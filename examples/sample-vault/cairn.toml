@@ -1,0 +1,7 @@
+site_title = "My Vault"
+base_url = ""
+slug_strategy = "auto"
+included_folders = []
+excluded_folders = [".obsidian", ".trash", ".git", "private", "public"]
+output_dir = "public"
+theme_path = ""

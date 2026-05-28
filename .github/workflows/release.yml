@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Build release binaries
+        run: zig build release
+
+      - name: Package binaries
+        run: |
+          cd zig-out
+          for dir in */; do
+            name="${dir%/}"
+            if [[ "$name" == *windows* ]]; then
+              zip -j "../cairn-${name}.zip" "$dir/cairn.exe"
+            else
+              tar -czf "../cairn-${name}.tar.gz" -C "$dir" cairn
+            fi
+          done
+          cd ..
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            cairn-*.tar.gz
+            cairn-*.zip
+          generate_release_notes: true
