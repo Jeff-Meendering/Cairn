@@ -43,6 +43,7 @@ test {
     _ = @import("slug.zig");
     _ = @import("html.zig");
     _ = @import("pool.zig");
+    _ = @import("sorting.zig");
     _ = @import("paths.zig");
     _ = @import("incremental.zig");
     _ = @import("fsutil.zig");

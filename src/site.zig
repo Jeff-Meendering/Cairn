@@ -5,6 +5,7 @@
 //! (tracked through the manifest), so repeated builds are cheap *and* can never
 //! leave stale pages behind.
 const std = @import("std");
+const sorting = @import("sorting.zig");
 const Config = @import("config.zig").Config;
 const Diagnostics = @import("diagnostics.zig").Diagnostics;
 const fsutil = @import("fsutil.zig");
@@ -1022,7 +1023,7 @@ const Emitter = struct {
 fn buildFeedItems(allocator: std.mem.Allocator, indices: []const usize, pages: []const content.Page) ![]outputs.FeedItem {
     const sorted = try allocator.dupe(usize, indices);
     const Ctx = struct { pages: []const content.Page };
-    std.mem.sort(usize, sorted, Ctx{ .pages = pages }, struct {
+    sorting.sort(usize, sorted, Ctx{ .pages = pages }, struct {
         fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
             const da = ctx.pages[a].date;
             const db = ctx.pages[b].date;
@@ -1543,8 +1544,8 @@ test "images: intrinsic dimensions, automatic resizing, resize() in templates" {
     const s1 = try t.build(&d1, .{});
     try std.testing.expectEqualStrings("", try d1.format(a));
     const page1 = try t.read("post/index.html");
-    try expectContains(page1, "<img src=\"/post/photo.jpg\" alt=\"Photo\" width=\"300\" height=\"150\" loading=\"lazy\" decoding=\"async\">");
-    try expectContains(page1, "<img src=\"/img/logo.png\" alt=\"Logo\" width=\"96\" height=\"48\"");
+    try expectContains(page1, "<img src=\"/post/photo.jpg\" alt=\"Photo\" width=\"300\" style=\"aspect-ratio:300/150\" loading=\"lazy\" decoding=\"async\">");
+    try expectContains(page1, "<img src=\"/img/logo.png\" alt=\"Logo\" width=\"96\" style=\"aspect-ratio:96/48\"");
     try expectContains(page1, "<img class=\"thumb\" src=\"/img/logo.32w.png\" width=\"32\" height=\"16\">");
     try expectContains(page1, "<i>96x48</i>");
     try std.testing.expectEqual(@as(usize, 1), s1.images);
@@ -1555,8 +1556,8 @@ test "images: intrinsic dimensions, automatic resizing, resize() in templates" {
     var d2 = Diagnostics.init(a);
     const s2 = try t.build(&d2, .{});
     const page2 = try t.read("post/index.html");
-    try expectContains(page2, "<img src=\"/post/photo.120w.jpg\" alt=\"Photo\" width=\"120\" height=\"60\"");
-    try expectContains(page2, "<img src=\"/img/logo.png\" alt=\"Logo\" width=\"96\" height=\"48\"");
+    try expectContains(page2, "<img src=\"/post/photo.120w.jpg\" alt=\"Photo\" width=\"120\" style=\"aspect-ratio:120/60\"");
+    try expectContains(page2, "<img src=\"/img/logo.png\" alt=\"Logo\" width=\"96\" style=\"aspect-ratio:96/48\"");
     const resized = image.probe(try t.read("post/photo.120w.jpg")).?;
     try std.testing.expectEqual(@as(u32, 120), resized.width);
     try std.testing.expectEqual(@as(u32, 60), resized.height);
@@ -1570,4 +1571,52 @@ test "images: intrinsic dimensions, automatic resizing, resize() in templates" {
     try std.testing.expect(s3.unchanged >= 2);
     try std.testing.expect(t.exists("post/photo.120w.jpg"));
     try std.testing.expect(t.exists("img/logo.32w.png"));
+}
+
+test "multilingual: one content directory per language" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    try t.write("cairn.toml",
+        \\title = "Site"
+        \\[languages.en]
+        \\name = "English"
+        \\content_dir = "content/en"
+        \\[languages.de]
+        \\name = "Deutsch"
+        \\content_dir = "de"
+        \\
+    );
+    try t.write("content/en/_index.md", "---\ntitle: Home\n---\nHi.\n");
+    try t.write("content/de/_index.md", "---\ntitle: Start\n---\nHallo.\n");
+    try t.write("content/en/docs/guide/index.md", "---\ntitle: Guide\n---\n![shot](shot.png) and [setup](../setup.md)\n");
+    try t.write("content/en/docs/guide/shot.png", "EN");
+    try t.write("content/de/docs/guide/index.md", "---\ntitle: Anleitung\n---\n![bild](shot.png) und [setup](../setup.md)\n");
+    try t.write("content/de/docs/guide/shot.png", "DE");
+    try t.write("content/en/docs/setup.md", "---\ntitle: Setup\n---\nx\n");
+    try t.write("content/de/docs/setup.md", "---\ntitle: Einrichtung\n---\nx\n");
+    // A layout variant for one language.
+    try t.write("layouts/partials/footer.de.html", "<footer>Impressum</footer>");
+
+    var d = Diagnostics.init(a);
+    _ = try t.build(&d, .{});
+    try std.testing.expectEqualStrings("", try d.format(a));
+
+    // The language directory is not part of the URL; the default language sits at the root.
+    const en = try t.read("docs/guide/index.html");
+    const de = try t.read("de/docs/guide/index.html");
+    try std.testing.expect(!t.exists("en/docs/guide/index.html"));
+    try expectContains(en, "<a href=\"/docs/setup/\">setup</a>");
+    try expectContains(de, "<a href=\"/de/docs/setup/\">setup</a>");
+    // Each language keeps its own copy of a file that exists in both directories.
+    try expectContains(en, "<img src=\"/docs/guide/shot.png\"");
+    try expectContains(de, "<img src=\"/de/docs/guide/shot.png\"");
+    try std.testing.expectEqualStrings("EN", try t.read("docs/guide/shot.png"));
+    try std.testing.expectEqualStrings("DE", try t.read("de/docs/guide/shot.png"));
+    // Pages are still paired as translations, and the German footer variant is used.
+    try expectContains(en, "hreflang=\"de\" href=\"/de/docs/guide/\"");
+    try expectContains(de, "<footer>Impressum</footer>");
+    try std.testing.expect(std.mem.indexOf(u8, en, "Impressum") == null);
+    try expectContains(try t.read("de/index.html"), "Start");
 }

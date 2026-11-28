@@ -1,6 +1,7 @@
 //! Content model: scans `content/`, `data/` and `static/`, parses front matter,
 //! and organises pages into sections and taxonomies.
 const std = @import("std");
+const sorting = @import("sorting.zig");
 const Config = @import("config.zig").Config;
 const Diagnostics = @import("diagnostics.zig").Diagnostics;
 const fsutil = @import("fsutil.zig");
@@ -471,7 +472,7 @@ fn listFilesSorted(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![
         if (paths.hasAnyHiddenSegment(rel)) continue;
         try files.append(allocator, rel);
     }
-    std.mem.sort([]const u8, files.items, {}, lessThanString);
+    sorting.sort([]const u8, files.items, {}, lessThanString);
     return files.toOwnedSlice(allocator);
 }
 
@@ -557,7 +558,7 @@ fn scanStaticFiles(allocator: std.mem.Allocator, io: std.Io, site_root: []const 
     try collectStaticDir(allocator, io, site_static, &files);
 
     const out = try allocator.dupe(StaticFile, files.values());
-    std.mem.sort(StaticFile, out, {}, struct {
+    sorting.sort(StaticFile, out, {}, struct {
         fn lessThan(_: void, a: StaticFile, b: StaticFile) bool {
             return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
         }
@@ -600,8 +601,12 @@ const RawFile = struct {
     stat_hash: u64,
     /// Index into the configured languages (0 = default language).
     lang: usize = 0,
-    /// `rel_path` without the language suffix; shared by all translations.
+    /// Language-neutral path: `rel_path` without the language suffix or the
+    /// language's content directory. Shared by all translations.
     key: []const u8 = "",
+    /// True for files inside a language's own content directory; such a
+    /// non-Markdown file belongs to that language only.
+    owned: bool = false,
 
     fn lessThan(_: void, a: RawFile, b: RawFile) bool {
         return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
@@ -776,10 +781,23 @@ fn scanFiles(
         if (entry.kind == .directory) continue;
         const rel = try paths.toUrlPath(allocator, entry.path);
         if (paths.hasAnyHiddenSegment(rel)) continue;
-        const dir_path = paths.dirname(rel);
-        const base_name = paths.basename(rel);
+        // A file under a language's content directory (content/fr/...) belongs to
+        // that language; the rest of its path is what it shares with its translations.
+        var dir_lang: ?usize = null;
+        var neutral = rel;
+        for (langs, 0..) |lang, i| {
+            const dir = lang.content_dir;
+            if (dir.len > 0 and rel.len > dir.len + 1 and std.mem.startsWith(u8, rel, dir) and rel[dir.len] == '/') {
+                dir_lang = i;
+                neutral = rel[dir.len + 1 ..];
+                break;
+            }
+        }
+        const dir_path = paths.dirname(neutral);
+        const base_name = paths.basename(neutral);
         if (std.ascii.eqlIgnoreCase(std.fs.path.extension(rel), ".md")) {
-            const split = try splitLanguage(allocator, base_name, langs);
+            // Inside a language directory the directory decides; elsewhere the file name does.
+            const split: LangSplit = if (dir_lang) |i| .{ .lang = i, .base_name = base_name } else try splitLanguage(allocator, base_name, langs);
             if (isIndexFile(split.base_name) and dir_path.len > 0) try leaf_dirs.put(allocator, dir_path, {});
             try md_files.append(allocator, .{
                 .rel_path = rel,
@@ -788,7 +806,8 @@ fn scanFiles(
                 // Markdown is hashed by content when it is read; only copied files need a stat.
                 .stat_hash = 0,
                 .lang = split.lang,
-                .key = if (split.base_name.ptr == base_name.ptr) rel else try joinUrlPath(allocator, dir_path, split.base_name),
+                .key = if (split.base_name.ptr == base_name.ptr) neutral else try joinUrlPath(allocator, dir_path, split.base_name),
+                .owned = dir_lang != null,
             });
         } else {
             try asset_files.append(allocator, .{
@@ -796,12 +815,15 @@ fn scanFiles(
                 .dir_path = dir_path,
                 .base_name = base_name,
                 .stat_hash = fsutil.hashFileStat(rel, try content_dir.statFile(io, entry.path, .{})),
+                .lang = dir_lang orelse 0,
+                .key = neutral,
+                .owned = dir_lang != null,
             });
         }
     }
     // Directory iteration order is filesystem-specific; sort for reproducible builds.
-    std.mem.sort(RawFile, md_files.items, {}, RawFile.lessThan);
-    std.mem.sort(RawFile, asset_files.items, {}, RawFile.lessThan);
+    sorting.sort(RawFile, md_files.items, {}, RawFile.lessThan);
+    sorting.sort(RawFile, asset_files.items, {}, RawFile.lessThan);
 
     // Read + hash + parse front matter in parallel; pages are assembled sequentially.
     const loaded = try allocator.alloc(Loaded, md_files.items.len);
@@ -1005,7 +1027,23 @@ fn assignAssets(allocator: std.mem.Allocator, scan: *const Scan, sites: []Site) 
 
     for (scan.asset_files) |af| {
         var asset: ContentAsset = undefined;
-        if (outermostLeafDir(af.dir_path, &scan.leaf_dirs)) |bundle_dir| {
+        if (af.owned) {
+            // A file in a language's own content directory is published in that language's tree only.
+            const site = &sites[af.lang];
+            var name: []const u8 = af.base_name;
+            var dest: []const u8 = undefined;
+            var page_index: ?usize = null;
+            if (outermostLeafDir(af.dir_path, &scan.leaf_dirs)) |bundle_dir| {
+                page_index = site.leaf_pages.get(bundle_dir) orelse continue;
+                name = af.key[bundle_dir.len + 1 ..];
+                dest = try joinUrlPath(allocator, paths.dirname(site.pages[page_index.?].output_path), name);
+            } else {
+                dest = try site.outRel(allocator, try joinUrlPath(allocator, try slug.urlizePath(allocator, af.dir_path), af.base_name));
+            }
+            asset = .{ .source_path = af.rel_path, .dest_path = dest, .url = try site.urlFor(allocator, dest), .name = name, .hash = af.stat_hash };
+            try site_assets[af.lang].append(allocator, asset);
+            if (page_index) |pi| try resources[af.lang][pi].append(allocator, asset);
+        } else if (outermostLeafDir(af.dir_path, &scan.leaf_dirs)) |bundle_dir| {
             const owner: usize = for (sites, 0..) |*site, si| {
                 if (site.leaf_pages.contains(bundle_dir)) break si;
             } else continue; // the bundle's page was skipped in every language (draft, future, expired)
@@ -1141,12 +1179,12 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
             return std.mem.order(u8, sa.path, sb.path) == .lt;
         }
     };
-    site.sections.sort(SectionOrder{ .sections = site.sections.values() });
+    site.sections.sortUnstable(SectionOrder{ .sections = site.sections.values() });
 
     var sec_it = site.sections.iterator();
     while (sec_it.next()) |entry| {
         const sec = entry.value_ptr;
-        std.mem.sort(usize, sec.pages.items, rank, struct {
+        sorting.sort(usize, sec.pages.items, rank, struct {
             fn lessThan(r: []const u32, a: usize, b: usize) bool {
                 return r[a] < r[b];
             }
@@ -1210,7 +1248,7 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
     const remaps = try allocator.alloc([]usize, site.taxonomies.count());
     for (site.taxonomies.values(), remaps) |*tax, *remap| {
         const old_keys = try allocator.dupe([]const u8, tax.terms.keys());
-        tax.terms.sort(TermOrder{ .terms = tax.terms.values() });
+        tax.terms.sortUnstable(TermOrder{ .terms = tax.terms.values() });
         remap.* = try allocator.alloc(usize, old_keys.len);
         for (old_keys, remap.*) |key, *new_index| new_index.* = tax.terms.getIndex(key).?;
     }
@@ -1311,7 +1349,7 @@ fn sortPageIndices(allocator: std.mem.Allocator, indices: []usize, pages: []cons
             .idx = pi,
         };
     }
-    std.mem.sort(Key, keys, pages, struct {
+    sorting.sort(Key, keys, pages, struct {
         fn lessThan(all: []const Page, a: Key, b: Key) bool {
             if (a.weight != b.weight) return a.weight < b.weight;
             if (a.dated != b.dated) return a.dated; // dated pages before undated ones

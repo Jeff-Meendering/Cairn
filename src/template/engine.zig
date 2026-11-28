@@ -5,6 +5,7 @@ const value_mod = @import("../value.zig");
 const json_value = @import("../json_value.zig");
 const slug = @import("../slug.zig");
 const html = @import("../html.zig");
+const sorting = @import("../sorting.zig");
 const markdown = @import("../markdown/markdown.zig");
 const Value = value_mod.Value;
 const Date = value_mod.Date;
@@ -32,6 +33,8 @@ pub const FunctionCallback = *const fn (
 pub const Engine = struct {
     allocator: std.mem.Allocator,
     templates: std.StringHashMapUnmanaged(ast.Template) = .empty,
+    /// True once a template named like `single.fr.html` has been added.
+    has_localized: bool = false,
     /// Macros from every loaded template, callable by name from anywhere.
     macros: std.StringHashMapUnmanaged(MacroDef) = .empty,
     /// Full site URL without trailing slash, e.g. "https://example.com/docs".
@@ -59,6 +62,21 @@ pub const Engine = struct {
             gop.value_ptr.* = .{ .macro = macro, .template_name = compiled.name };
         }
         try self.templates.put(self.allocator, try self.allocator.dupe(u8, name), compiled);
+        if (std.fs.path.extension(std.fs.path.stem(name)).len > 1) self.has_localized = true;
+    }
+
+    /// Look up a template, preferring the variant for `lang` when one exists:
+    /// rendering a French page with `single.html` uses `single.fr.html` if present.
+    /// This applies to layouts, `extends` parents, partials and shortcodes alike.
+    fn find(self: *const Engine, name: []const u8, lang: []const u8) ?*const ast.Template {
+        if (self.has_localized and lang.len > 0) {
+            var buf: [512]u8 = undefined;
+            const ext = std.fs.path.extension(name);
+            if (std.fmt.bufPrint(&buf, "{s}.{s}{s}", .{ name[0 .. name.len - ext.len], lang, ext })) |localized| {
+                if (self.templates.getPtr(localized)) |tmpl| return tmpl;
+            } else |_| {}
+        }
+        return self.templates.getPtr(name);
     }
 
     pub fn hasTemplate(self: *const Engine, name: []const u8) bool {
@@ -103,7 +121,11 @@ pub const Engine = struct {
         context: Value,
         err_info: ?*ErrorInfo,
     ) RenderError![]u8 {
-        const tmpl = self.templates.get(template_name) orelse {
+        const site_value: Value = context.get("site") orelse .null_val;
+        const lang_value: Value = site_value.get("language") orelse .null_val;
+        const lang = lang_value.asString() orelse "";
+
+        const tmpl = self.find(template_name, lang) orelse {
             if (err_info) |info| {
                 info.* = .{ .template_name = template_name, .line = 1, .column = 1, .message = "Template not found" };
             }
@@ -113,9 +135,9 @@ pub const Engine = struct {
         // Resolve inheritance chain: [child, parent, ..., root]
         var chain: std.ArrayList(*const ast.Template) = .empty;
         defer chain.deinit(allocator);
-        try chain.append(allocator, &tmpl);
+        try chain.append(allocator, tmpl);
 
-        var cur = &tmpl;
+        var cur = tmpl;
         var depth: usize = 0;
         while (cur.extends) |parent_name| {
             depth += 1;
@@ -125,7 +147,7 @@ pub const Engine = struct {
                 }
                 return error.InheritanceCycle;
             }
-            const parent = self.templates.getPtr(parent_name) orelse {
+            const parent = self.find(parent_name, lang) orelse {
                 if (err_info) |info| {
                     info.* = .{ .template_name = cur.name, .line = 1, .column = 1, .message = "Parent template not found" };
                 }
@@ -164,6 +186,7 @@ pub const Engine = struct {
             .scopes = &scopes,
             .block_stacks = &block_stacks,
             .err_info = err_info,
+            .lang = lang,
         };
 
         var out: std.ArrayList(u8) = .empty;
@@ -198,6 +221,8 @@ const Evaluator = struct {
     active_block: ?ActiveBlock = null,
     include_depth: usize = 0,
     macro_depth: usize = 0,
+    /// Language of the page being rendered; selects `name.<lang>.html` variants.
+    lang: []const u8 = "",
     err_info: ?*ErrorInfo = null,
 
     fn fail(self: *Evaluator, comptime err: RenderError, line: usize, col: usize, msg: []const u8) RenderError {
@@ -323,7 +348,7 @@ const Evaluator = struct {
                     const inc_name = name_val.asString() orelse {
                         return self.fail(error.InvalidArguments, node.line, node.col, "Include path must evaluate to a string");
                     };
-                    const inc_tmpl = self.engine.templates.get(inc_name) orelse {
+                    const inc_tmpl = self.engine.find(inc_name, self.lang) orelse {
                         return self.fail(error.TemplateNotFound, node.line, node.col, "Included template not found");
                     };
 
@@ -950,7 +975,8 @@ const Evaluator = struct {
             var out = Value.emptyList();
             try out.list.appendSlice(self.allocator, items);
             const Ctx = struct { field: []const u8 };
-            std.mem.sort(Value, out.list.items, Ctx{ .field = field_name }, struct {
+            // Stable, so items with equal keys keep the order they came in.
+            try sorting.stableSort(Value, self.allocator, out.list.items, Ctx{ .field = field_name }, struct {
                 fn lessThan(ctx: Ctx, a: Value, b: Value) bool {
                     const av = if (ctx.field.len > 0) a.getPath(ctx.field) orelse .null_val else a;
                     const bv = if (ctx.field.len > 0) b.getPath(ctx.field) orelse .null_val else b;
@@ -1327,4 +1353,30 @@ test "macros: positional, named and default arguments, shared across templates" 
     try std.testing.expectError(error.MacroRecursion, eng.render(a, "loop.html", Value.emptyMap(), &info));
 
     try std.testing.expectError(error.DuplicateBlock, eng.addTemplate("other.html", "{% macro card() %}{% endmacro %}", &info));
+}
+
+test "language-specific template variants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var eng = Engine.init(a);
+    try eng.addTemplate("baseof.html", "[{% block main %}{% endblock %}|{% include \"partials/footer.html\" %}]", null);
+    try eng.addTemplate("baseof.fr.html", "<{% block main %}{% endblock %}|{% include \"partials/footer.html\" %}>", null);
+    try eng.addTemplate("single.html", "{% extends \"baseof.html\" %}{% block main %}page{% endblock %}", null);
+    try eng.addTemplate("partials/footer.html", "footer", null);
+    try eng.addTemplate("partials/footer.de.html", "Fußzeile", null);
+
+    const render = struct {
+        fn run(engine: *const Engine, allocator: std.mem.Allocator, lang: []const u8) ![]u8 {
+            var site = Value.emptyMap();
+            try site.put(allocator, "language", .{ .string = lang });
+            var ctx = Value.emptyMap();
+            try ctx.put(allocator, "site", site);
+            return engine.render(allocator, "single.html", ctx, null);
+        }
+    }.run;
+    try std.testing.expectEqualStrings("[page|footer]", try render(&eng, a, "en"));
+    try std.testing.expectEqualStrings("<page|footer>", try render(&eng, a, "fr"));
+    try std.testing.expectEqualStrings("[page|Fußzeile]", try render(&eng, a, "de"));
 }

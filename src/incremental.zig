@@ -6,6 +6,7 @@
 //! what would be written differs from the recorded one, which makes skipping
 //! correct by construction: no dependency tracking can go stale.
 const std = @import("std");
+const sorting = @import("sorting.zig");
 const fsutil = @import("fsutil.zig");
 
 pub const manifest_file = ".cairn-manifest";
@@ -56,7 +57,7 @@ pub const Manifest = struct {
         var it = self.entries.keyIterator();
         var n: usize = 0;
         while (it.next()) |key| : (n += 1) paths[n] = key.*;
-        std.mem.sort([]const u8, paths, {}, struct {
+        sorting.sort([]const u8, paths, {}, struct {
             fn lessThan(_: void, a: []const u8, b: []const u8) bool {
                 return std.mem.order(u8, a, b) == .lt;
             }

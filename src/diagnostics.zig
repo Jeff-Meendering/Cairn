@@ -1,4 +1,5 @@
 const std = @import("std");
+const sorting = @import("sorting.zig");
 
 pub const Severity = enum { warning, err };
 
@@ -88,7 +89,7 @@ pub const Diagnostics = struct {
 
     /// Order by path, line, then message so output does not depend on thread scheduling.
     pub fn sort(self: *Diagnostics) void {
-        std.mem.sort(Diagnostic, self.items.items, {}, struct {
+        sorting.sort(Diagnostic, self.items.items, {}, struct {
             fn lessThan(_: void, a: Diagnostic, b: Diagnostic) bool {
                 if (a.severity != b.severity) return a.severity == .err;
                 const by_path = std.mem.order(u8, a.path, b.path);

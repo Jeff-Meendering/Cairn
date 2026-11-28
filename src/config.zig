@@ -1,4 +1,5 @@
 const std = @import("std");
+const sorting = @import("sorting.zig");
 const fsutil = @import("fsutil.zig");
 const toml = @import("toml.zig");
 const value_mod = @import("value.zig");
@@ -19,6 +20,9 @@ pub const Language = struct {
     /// Display name for language switchers ("Français").
     name: []const u8,
     weight: i64 = 0,
+    /// Directory inside content/ that holds this language's files ("fr" for
+    /// content/fr/). Empty when translations are told apart by file name (post.fr.md).
+    content_dir: []const u8 = "",
     /// Raw table, kept for per-language overrides (title, description, params, menus).
     table: Value = .null_val,
 };
@@ -353,7 +357,20 @@ fn parseInto(allocator: std.mem.Allocator, contents: []const u8, cfg: *Config, d
             if (table != .map) continue;
             const name = if (table.get("name")) |nv| nv.asString() orelse entry.key_ptr.* else entry.key_ptr.*;
             const weight = if (table.get("weight")) |wv| wv.asInt() orelse 0 else 0;
-            try langs.append(allocator, .{ .code = entry.key_ptr.*, .name = name, .weight = weight, .table = table });
+            var content_dir: []const u8 = "";
+            if (table.get("content_dir") orelse table.get("contentDir")) |cv| {
+                if (cv.asString()) |raw| {
+                    // Accept both "content/fr" (Hugo's form) and "fr".
+                    var dir = std.mem.trim(u8, raw, "/ ");
+                    if (std.mem.startsWith(u8, dir, "content/")) dir = dir["content/".len..];
+                    if (std.mem.eql(u8, dir, "content") or std.mem.indexOf(u8, dir, "..") != null) {
+                        if (diagnostics) |diag| try diag.warnFmt("config-language", "cairn.toml", null, "languages.{s}.content_dir must be a directory inside content/; ignoring '{s}'", .{ entry.key_ptr.*, raw });
+                    } else {
+                        content_dir = dir;
+                    }
+                }
+            }
+            try langs.append(allocator, .{ .code = entry.key_ptr.*, .name = name, .weight = weight, .content_dir = content_dir, .table = table });
         }
         if (langs.items.len > 0) {
             // The default language is `default_language`, else `language` if it is
@@ -370,7 +387,7 @@ fn parseInto(allocator: std.mem.Allocator, contents: []const u8, cfg: *Config, d
                     return std.mem.order(u8, x.code, y.code) == .lt;
                 }
             };
-            std.mem.sort(Language, langs.items, Order{ .default = wanted }, Order.lessThan);
+            sorting.sort(Language, langs.items, Order{ .default = wanted }, Order.lessThan);
             cfg.languages = try langs.toOwnedSlice(allocator);
             cfg.language = cfg.languages[0].code;
         }
@@ -392,7 +409,8 @@ fn parseMenus(allocator: std.mem.Allocator, mmap: value_mod.Map, menus: *std.Str
                 .parent = if (elem.get("parent")) |pv| pv.asString() else null,
             });
         }
-        std.mem.sort(MenuItem, items.items, {}, struct {
+        // Stable: items with the same weight and name keep the order they were written in.
+        std.sort.insertion(MenuItem, items.items, {}, struct {
             fn lessThan(_: void, x: MenuItem, y: MenuItem) bool {
                 if (x.weight != y.weight) return x.weight < y.weight;
                 return std.mem.order(u8, x.name, y.name) == .lt;

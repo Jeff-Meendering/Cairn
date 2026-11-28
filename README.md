@@ -41,7 +41,7 @@ Same content, equivalent templates (lists with pagination, tags, related pages, 
 | Full build | **0.44 s** | 23.8 s |
 | Peak memory | **547 MB** | 3,026 MB |
 
-The Cairn binary is 1.9 MB; Hugo's is 60 MB.
+The Cairn binary is 1.5 MB; Hugo's is 60 MB.
 
 Reproduce it (Hugo is picked up from `PATH` or `$HUGO`):
 
@@ -203,6 +203,16 @@ content/
 - Interface strings live in `i18n/<code>.toml` (`read_more = "Lire la suite"`) and are used as `{{ t("read_more") }}`. Missing keys fall back to the default language.
 - A link to `other.md` from a French page goes to the French version when it exists.
 - Use `{{ '/tags/' | lang_url }}` for hand-written links that should stay inside the current language.
+- Prefer one directory per language? Set `content_dir` and skip the file-name suffixes. The directory is not part of the URL:
+
+  ```toml
+  [languages.en]
+  content_dir = "content/en"    # content/en/about.md -> /about/
+  [languages.fr]
+  content_dir = "content/fr"    # content/fr/about.md -> /fr/about/
+  ```
+
+- Any layout, partial or shortcode can have a per-language variant: `partials/footer.fr.html` is used instead of `partials/footer.html` on French pages.
 
 ## Images
 
@@ -213,16 +223,16 @@ Markdown images need no extra syntax:
 ```
 
 ```html
-<img src="/blog/trip/sunset.1600w.jpg" alt="Sunset over the bay" width="1600" height="1067" loading="lazy" decoding="async">
+<img src="/blog/trip/sunset.1600w.jpg" alt="Sunset over the bay" width="1600" style="aspect-ratio:1600/1067" loading="lazy" decoding="async">
 ```
 
-- `width` and `height` are read from the file (PNG, JPEG, GIF, WebP), so the page does not jump while images load. Turn this off with `image_dimensions = false`.
+- The size is read from the file (PNG, JPEG, GIF, WebP) and written as a width plus an aspect ratio, so the browser reserves the right space before the image loads and nothing jumps. It needs no CSS on your side: the image still scales down correctly under a plain `max-width: 100%`. Turn it off with `image_dimensions = false`.
 - With `image_max_width = 1600` in `cairn.toml`, any PNG or JPEG wider than that is published as a resized copy next to the original (`sunset.1600w.jpg`); smaller images are left alone. `image_quality` (default `82`) sets the JPEG quality.
 - In templates, `resize(path, width)` returns `{ url, width, height }` for a resized copy and `image(path)` the same for the original. `path` is a file under `static/` (`"img/hero.jpg"`) or the `url` of a page resource.
 
 ```jinja
 {% set hero = resize("img/hero.jpg", 1200) %}
-<img src="{{ hero.url }}" width="{{ hero.width }}" height="{{ hero.height }}" alt="">
+<img src="{{ hero.url }}" width="{{ hero.width }}" style="aspect-ratio:{{ hero.width }}/{{ hero.height }}" alt="">
 ```
 
 Resizing runs in parallel, keeps colour profiles and EXIF orientation, and is skipped on later builds unless the source image changes. A 12-megapixel JPEG takes about 0.1 s the first time. WebP and AVIF output are not generated: encoders for them would multiply the size of the binary.

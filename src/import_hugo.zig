@@ -6,6 +6,7 @@
 //! `relref`, `highlight`) are rewritten. Go templates cannot be converted, so
 //! the report lists what still needs a human: custom layouts and shortcodes.
 const std = @import("std");
+const sorting = @import("sorting.zig");
 const fsutil = @import("fsutil.zig");
 const paths = @import("paths.zig");
 const value_mod = @import("value.zig");
@@ -133,7 +134,7 @@ pub fn importSite(allocator: std.mem.Allocator, io: std.Io, source: []const u8, 
     }
     if (hugo.get("languages")) |langs| {
         if (langs == .map and langs.map.count() > 1) {
-            try notes.append(allocator, "Languages were imported. Translations are matched by file name (post.fr.md); content kept in per-language directories needs to be renamed.");
+            try notes.append(allocator, "Languages were imported. Translations are matched by file name (post.fr.md) or by a per-language content_dir; check the [languages] tables in cairn.toml.");
         }
     }
 
@@ -151,7 +152,7 @@ fn listFiles(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const
         if (paths.hasAnyHiddenSegment(rel)) continue;
         try files.append(allocator, rel);
     }
-    std.mem.sort([]const u8, files.items, {}, struct {
+    sorting.sort([]const u8, files.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
@@ -248,6 +249,14 @@ fn convertConfig(allocator: std.mem.Allocator, hugo: Value, notes: *std.ArrayLis
                 try out.print(allocator, "\n[languages.{s}]\n", .{entry.key_ptr.*});
                 if (getAny(lang, &.{ "languageName", "label" })) |v| try writeKeyValue(&out, allocator, "name", v);
                 if (lang.get("title")) |v| try writeKeyValue(&out, allocator, "title", v);
+                if (lang.get("contentDir")) |v| {
+                    const dir = v.asString() orelse "";
+                    if (std.mem.startsWith(u8, dir, "content/")) {
+                        try writeKeyValue(&out, allocator, "content_dir", v);
+                    } else if (dir.len > 0) {
+                        try notes.append(allocator, try std.fmt.allocPrint(allocator, "Language '{s}' keeps its content in {s}/, outside content/. Move it to content/{s}/ and set content_dir = \"content/{s}\" under [languages.{s}].", .{ entry.key_ptr.*, dir, entry.key_ptr.*, entry.key_ptr.*, entry.key_ptr.* }));
+                    }
+                }
                 if (lang.get("params")) |p| {
                     if (p == .map and p.map.count() > 0) {
                         if (p.get("description")) |d| {

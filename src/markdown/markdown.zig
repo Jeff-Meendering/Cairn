@@ -2387,7 +2387,11 @@ const Renderer = struct {
                         try out.append(a, '"');
                     }
                     if (link.width != 0 and link.height != 0) {
-                        try out.print(a, " width=\"{d}\" height=\"{d}\"", .{ link.width, link.height });
+                        // `width` plus an aspect ratio reserves the right space while the image
+                        // loads and stays undistorted when CSS narrows it (`max-width: 100%`),
+                        // whether or not the stylesheet also says `height: auto`. A `height`
+                        // attribute would pin the height in that case.
+                        try out.print(a, " width=\"{d}\" style=\"aspect-ratio:{d}/{d}\"", .{ link.width, link.width, link.height });
                     }
                     try out.appendSlice(a, if (r.strict) " />" else " loading=\"lazy\" decoding=\"async\">");
                     i = it.x; // skip the description up to image_close

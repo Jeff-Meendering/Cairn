@@ -507,7 +507,7 @@ test "link resolver: rewriting and intrinsic image dimensions" {
         \\[r]: <my page.md> 'T'
     ;
     const res = try cm.render(a, md, .{ .resolve_link = Resolver.resolve, .link_ctx = &state });
-    try expectContains(res.html, "<img src=\"/img/cat.png\" alt=\"A cat &amp; dog\" title=\"The &quot;cat&quot;\" width=\"640\" height=\"480\" loading=\"lazy\" decoding=\"async\">");
+    try expectContains(res.html, "<img src=\"/img/cat.png\" alt=\"A cat &amp; dog\" title=\"The &quot;cat&quot;\" width=\"640\" style=\"aspect-ratio:640/480\" loading=\"lazy\" decoding=\"async\">");
     try expectContains(res.html, "<img src=\"/img/nosize.png\" alt=\"n\" loading=\"lazy\" decoding=\"async\">");
     try expectContains(res.html, "<img src=\"https://x.y/z.png\" alt=\"ext\" loading=\"lazy\" decoding=\"async\">");
     try expectContains(res.html, "<a href=\"/site/other.md#frag\">page</a> <a href=\"/site/my%20page.md\" title=\"T\">ref</a> <a href=\"https://x.y/\">ext</a> <a href=\"https://auto.link\">https://auto.link</a>");
@@ -516,7 +516,7 @@ test "link resolver: rewriting and intrinsic image dimensions" {
     try expectContains(res.plain_text, "A cat & dog n ext page ref ext https://auto.link");
 
     const strict = try cm.render(a, "![a](cat.png)\n", .{ .strict = true, .resolve_link = Resolver.resolve, .link_ctx = &state });
-    try std.testing.expectEqualStrings("<p><img src=\"/img/cat.png\" alt=\"a\" width=\"640\" height=\"480\" /></p>\n", strict.html);
+    try std.testing.expectEqualStrings("<p><img src=\"/img/cat.png\" alt=\"a\" width=\"640\" style=\"aspect-ratio:640/480\" /></p>\n", strict.html);
 }
 
 test "raw_html = false escapes HTML blocks and inline HTML" {

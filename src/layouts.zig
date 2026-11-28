@@ -48,7 +48,7 @@ pub fn loadAll(
             return std.mem.order(u8, ctx.keys[a], ctx.keys[b]) == .lt;
         }
     };
-    sources.sort(ByName{ .keys = sources.keys() });
+    sources.sortUnstable(ByName{ .keys = sources.keys() });
 
     var hasher = std.hash.Wyhash.init(0);
     var it = sources.iterator();

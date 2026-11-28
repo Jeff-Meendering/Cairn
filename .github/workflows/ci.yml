@@ -7,6 +7,41 @@ on:
 
 jobs:
   test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      # Unit and end-to-end tests, the CommonMark 0.31.2 spec suite, the image
+      # codecs, the native file watcher for this OS, and smoke fuzzing.
+      - name: Run tests
+        run: zig build test --summary all
+
+      - name: Build the example site
+        shell: bash
+        run: |
+          zig build -Doptimize=ReleaseFast
+          ./zig-out/bin/cairn build examples/starter-site -o ci-out --minify
+          test -f ci-out/index.html
+          test -f ci-out/page/2/index.html
+          test -f ci-out/blog/hello-cairn/index.html
+          test -f ci-out/blog/hello-cairn/architecture.svg
+          test -f ci-out/rss.xml
+          test -f ci-out/sitemap.xml
+          test -f ci-out/search-index.json
+          # A second build with no changes must be a no-op.
+          ./zig-out/bin/cairn build examples/starter-site -o ci-out --minify | grep -q "Up to date"
+
+  lint-and-release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,30 +54,11 @@ jobs:
       - name: Check formatting
         run: zig fmt --check src build.zig
 
-      - name: Build and run tests
-        run: |
-          zig build
-          # Unit and end-to-end tests, the CommonMark 0.31.2 spec suite, and smoke fuzzing
-          zig build test --summary all
-
       - name: Cross-compile release targets
         run: zig build release
 
-      - name: Build starter site smoke test
-        run: |
-          zig build -Doptimize=ReleaseFast
-          ./zig-out/bin/cairn build examples/starter-site -o /tmp/cairn-ci-out --minify
-          test -f /tmp/cairn-ci-out/index.html
-          test -f /tmp/cairn-ci-out/page/2/index.html
-          test -f /tmp/cairn-ci-out/blog/hello-cairn/index.html
-          test -f /tmp/cairn-ci-out/blog/hello-cairn/architecture.svg
-          test -f /tmp/cairn-ci-out/rss.xml
-          test -f /tmp/cairn-ci-out/sitemap.xml
-          test -f /tmp/cairn-ci-out/search-index.json
-          # A second build with no changes must be a no-op.
-          ./zig-out/bin/cairn build examples/starter-site -o /tmp/cairn-ci-out --minify | grep -q "Up to date"
-
       - name: Benchmark smoke test
         run: |
+          zig build -Doptimize=ReleaseFast
           python3 bench/gen.py /tmp/cairn-bench 2000
           ./zig-out/bin/cairn build /tmp/cairn-bench --timings
