@@ -9,7 +9,7 @@ pub fn toUrlPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 }
 
 pub fn dirname(path: []const u8) []const u8 {
-    return std.fs.path.dirname(std.mem.trimEnd(u8, path, "/")) orelse "";
+    return std.fs.path.dirname(std.mem.trimEnd(u8, path, "/\\")) orelse "";
 }
 
 pub fn basename(path: []const u8) []const u8 {
@@ -17,7 +17,7 @@ pub fn basename(path: []const u8) []const u8 {
 }
 
 pub fn hasAnyHiddenSegment(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
+    var it = std.mem.splitAny(u8, path, "/\\");
     while (it.next()) |segment| {
         if (segment.len > 0 and segment[0] == '.') return true;
     }
@@ -27,9 +27,7 @@ pub fn hasAnyHiddenSegment(path: []const u8) bool {
 pub fn normalizeRelative(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     defer parts.deinit(allocator);
-    const slashy = try toUrlPath(allocator, path);
-    defer allocator.free(slashy);
-    var it = std.mem.splitScalar(u8, slashy, '/');
+    var it = std.mem.splitAny(u8, path, "/\\");
     while (it.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
         if (std.mem.eql(u8, part, "..")) {

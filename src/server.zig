@@ -1,16 +1,8 @@
-//! Development server: serves the build output, rebuilds when sources change,
-//! and reloads connected browsers.
-//!
-//! * Every connection is handled concurrently, so an idle keep-alive or
-//!   speculative browser connection can no longer freeze the server.
-//! * A watcher task rebuilds as soon as a source file changes; browsers wait on a
-//!   long-poll and reload the moment the new build is ready.
-//! * A failed build is shown in the browser (and the terminal) instead of
-//!   leaving stale pages on screen.
 const std = @import("std");
 const Config = @import("config.zig").Config;
 const Diagnostics = @import("diagnostics.zig").Diagnostics;
 const fsutil = @import("fsutil.zig");
+const incremental = @import("incremental.zig");
 const paths = @import("paths.zig");
 const site = @import("site.zig");
 const html = @import("html.zig");
@@ -20,29 +12,40 @@ pub const ServeOptions = struct {
     site_root: []const u8 = ".",
     out_dir: []const u8 = ".cairn-dev",
     port: u16 = 1313,
-    /// Address to bind. "0.0.0.0" makes the server reachable from other devices.
     host: []const u8 = "127.0.0.1",
     build_drafts: bool = false,
     build_future: bool = false,
 };
 
 const long_poll_ms = 25_000;
+const poll_rescan_interval_ns = 300 * std.time.ns_per_ms;
 const max_file_bytes = 512 * 1024 * 1024;
+const max_headers = 128;
+const live_endpoint = "/__cairn_live";
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, options: ServeOptions, initial_config: Config, diagnostics: *Diagnostics) !void {
+    _ = diagnostics;
     const bind_host = if (std.mem.eql(u8, options.host, "localhost")) "127.0.0.1" else options.host;
     var address = std.Io.net.IpAddress.parse(bind_host, options.port) catch {
         std.debug.print("error: '{s}' is not a valid IP address for --host\n", .{options.host});
         return error.InvalidArguments;
     };
-    // A wildcard address is not something a browser can open; show localhost instead.
+
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const bound_port = server.socket.address.getPort();
+
     const wildcard = std.mem.eql(u8, bind_host, "0.0.0.0") or std.mem.eql(u8, bind_host, "::");
-    const shown_host = if (wildcard) "localhost" else if (std.mem.indexOfScalar(u8, bind_host, ':') != null)
+    const owned_host: ?[]u8 = if (!wildcard and std.mem.indexOfScalar(u8, bind_host, ':') != null)
         try std.fmt.allocPrint(allocator, "[{s}]", .{bind_host})
     else
-        bind_host;
-    const local_base = try std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ shown_host, options.port });
+        null;
+    defer if (owned_host) |h| allocator.free(h);
+    const shown_host = if (wildcard) "localhost" else owned_host orelse bind_host;
+    const local_base = try std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ shown_host, bound_port });
+    defer allocator.free(local_base);
 
+    const nonce: u64 = @truncate(@as(u128, @bitCast(@as(i128, std.Io.Clock.awake.now(io).nanoseconds))));
     var state = DevState{
         .io = io,
         .site_root = options.site_root,
@@ -50,18 +53,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: ServeOptions, init
         .local_base_url = local_base,
         .build_drafts = options.build_drafts,
         .build_future = options.build_future,
+        .nonce = nonce,
     };
-
-    // Bind first: a port conflict should fail fast, before any build output.
-    var server = try address.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
+    defer state.deinit();
 
     std.debug.print("\n  {s}\n", .{initial_config.title});
-    diagnostics.print();
     state.source_stamp = computeSourceStamp(io, options.site_root) catch 0;
     state.rebuild();
     std.debug.print("  Serving at {s}/ (live reload enabled, Ctrl+C to stop)\n", .{local_base});
-    if (wildcard) std.debug.print("  Reachable from other devices at http://<this-machine's-address>:{d}/\n", .{options.port});
+    if (wildcard) std.debug.print("  Reachable from other devices at http://<this-machine's-address>:{d}/\n", .{bound_port});
     std.debug.print("\n", .{});
 
     var out = try fsutil.prepareOutputDir(io, options.out_dir);
@@ -76,13 +76,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: ServeOptions, init
     };
 
     while (true) {
-        const stream = server.accept(io) catch |err| {
-            std.debug.print("warning: accept failed: {s}\n", .{@errorName(err)});
-            continue;
+        const stream = server.accept(io) catch |err| switch (err) {
+            error.Canceled => return,
+            else => {
+                std.debug.print("warning: accept failed: {s}\n", .{@errorName(err)});
+                io.sleep(.fromMilliseconds(50), .awake) catch return;
+                continue;
+            },
         };
-        group.concurrent(io, serveConnection, .{ &state, stream }) catch {
-            // No spare thread: serve inline rather than dropping the request.
-            serveConnection(&state, stream);
+        group.concurrent(io, serveConnection, .{ &state, stream, false }) catch {
+            serveConnection(&state, stream, true);
         };
     }
 }
@@ -95,72 +98,94 @@ const DevState = struct {
     local_base_url: []const u8,
     build_drafts: bool,
     build_future: bool,
+    nonce: u64,
     watch_on_request: bool = false,
 
-    /// Readers (requests) share the lock; a rebuild takes it exclusively so a
-    /// request never observes a half-written site.
-    files: std.Io.RwLock = .init,
-    /// Serialises rebuilds and guards `source_stamp` / `error_html`.
+    files_lock: std.Io.RwLock = .init,
     build_mutex: std.Io.Mutex = .init,
     source_stamp: u64 = 0,
     build_id: std.atomic.Value(u64) = .init(0),
-    /// Rendered error page for the most recent failed build (smp-allocated), or null.
+    last_poll_check_ns: std.atomic.Value(i64) = .init(0),
     error_html: ?[]u8 = null,
 
+    fn deinit(self: *DevState) void {
+        if (self.error_html) |old| std.heap.smp_allocator.free(old);
+        self.error_html = null;
+    }
+
+    fn currentToken(self: *const DevState, buf: *[48]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{x}-{d}", .{ self.nonce, self.build_id.load(.acquire) }) catch "0-0";
+    }
+
+    fn checkForChangesThrottled(self: *DevState) void {
+        const now: i64 = @truncate(std.Io.Clock.awake.now(self.io).nanoseconds);
+        const last = self.last_poll_check_ns.load(.monotonic);
+        if (now - last < poll_rescan_interval_ns) return;
+        if (self.last_poll_check_ns.cmpxchgWeak(last, now, .acq_rel, .monotonic) != null) return;
+        self.checkForChanges();
+    }
+
     fn checkForChanges(self: *DevState) void {
-        const stamp = computeSourceStamp(self.io, self.site_root) catch return;
         self.build_mutex.lockUncancelable(self.io);
-        const changed = stamp != self.source_stamp;
-        if (changed) self.source_stamp = stamp;
-        self.build_mutex.unlock(self.io);
-        if (changed) self.rebuild();
+        defer self.build_mutex.unlock(self.io);
+        const stamp = computeSourceStamp(self.io, self.site_root) catch return;
+        if (stamp == self.source_stamp) return;
+        self.source_stamp = stamp;
+        self.rebuildLocked();
     }
 
     fn rebuild(self: *DevState) void {
-        const io = self.io;
-        self.build_mutex.lockUncancelable(io);
-        defer self.build_mutex.unlock(io);
+        self.build_mutex.lockUncancelable(self.io);
+        defer self.build_mutex.unlock(self.io);
+        self.rebuildLocked();
+    }
 
+    fn rebuildLocked(self: *DevState) void {
+        const io = self.io;
         var build_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer build_arena.deinit();
         const allocator = build_arena.allocator();
         var diagnostics = Diagnostics.init(allocator);
         const start = std.Io.Clock.awake.now(io);
 
-        // Requests read `error_html` and the output files under the shared lock,
-        // so both change together under the exclusive one.
         const smp = std.heap.smp_allocator;
-        self.files.lockUncancelable(io);
+        self.files_lock.lockUncancelable(io);
+        const had_error = self.error_html != null;
         const result = self.buildOnce(allocator, &diagnostics);
+        const next_id = self.build_id.load(.monotonic) + 1;
+        var token_buf: [48]u8 = undefined;
+        const next_token = std.fmt.bufPrint(&token_buf, "{x}-{d}", .{ self.nonce, next_id }) catch "0-0";
         var new_error: ?[]u8 = null;
         if (result) |_| {} else |err| {
             const report = diagnostics.format(allocator) catch "";
-            new_error = renderErrorPage(smp, @errorName(err), report) catch null;
+            new_error = renderErrorPage(smp, @errorName(err), report, next_token) catch null;
         }
         if (self.error_html) |old| smp.free(old);
         self.error_html = new_error;
-        self.files.unlock(io);
+        self.files_lock.unlock(io);
 
         diagnostics.print();
 
+        var should_bump = had_error or new_error != null;
         if (result) |summary| {
             const ms = elapsedMs(start, std.Io.Clock.awake.now(io));
             if (summary.up_to_date) {
                 std.debug.print("  Up to date ({d}ms)\n", .{ms});
             } else {
+                should_bump = true;
                 std.debug.print("  Built {d} pages: {d} written, {d} unchanged, {d} removed ({d}ms)\n", .{
                     summary.pages, summary.written, summary.unchanged, summary.removed, ms,
                 });
             }
         } else |err| {
+            should_bump = true;
             std.debug.print("  Build failed: {s}\n", .{@errorName(err)});
         }
-        _ = self.build_id.fetchAdd(1, .release);
+        if (should_bump) _ = self.build_id.fetchAdd(1, .release);
     }
 
     fn buildOnce(self: *DevState, allocator: std.mem.Allocator, diagnostics: *Diagnostics) !site.BuildSummary {
         var cfg = try Config.load(allocator, self.io, self.site_root, diagnostics);
-        // Links must point at the dev server, not the production host.
         cfg.setBaseUrl(self.local_base_url);
         return site.buildSite(allocator, self.io, .{
             .site_root = self.site_root,
@@ -179,21 +204,19 @@ fn watchLoop(state: *DevState) std.Io.Cancelable!void {
     while (true) {
         const event = try watcher.wait(state.io);
         if (event.rescan) watcher.watchTree(state.io, state.site_root);
-        // File stamps decide whether anything really changed; events only say "look now".
         state.checkForChanges();
     }
 }
 
-fn serveConnection(state: *DevState, stream: std.Io.net.Stream) void {
+fn serveConnection(state: *DevState, stream: std.Io.net.Stream, inline_mode: bool) void {
     defer stream.close(state.io);
-    handleConnection(state, stream) catch |err| switch (err) {
-        // The browser going away mid-response is routine, not worth a warning.
+    handleConnection(state, stream, inline_mode) catch |err| switch (err) {
         error.WriteFailed, error.ReadFailed => {},
         else => std.debug.print("warning: request error: {s}\n", .{@errorName(err)}),
     };
 }
 
-fn handleConnection(state: *DevState, stream: std.Io.net.Stream) !void {
+fn handleConnection(state: *DevState, stream: std.Io.net.Stream, inline_mode: bool) !void {
     const io = state.io;
 
     var request_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -202,167 +225,217 @@ fn handleConnection(state: *DevState, stream: std.Io.net.Stream) !void {
 
     var read_buffer: [8192]u8 = undefined;
     var reader = stream.reader(io, &read_buffer);
-    const first_line = (try reader.interface.takeDelimiter('\n')) orelse return;
+    const first_line = (reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+        error.StreamTooLong => return writeResponse(io, stream, "414 URI Too Long", "text/plain; charset=utf-8", "URI Too Long", true, ""),
+        else => return err,
+    }) orelse return;
     const request_line = try allocator.dupe(u8, first_line);
-    while (try reader.interface.takeDelimiter('\n')) |header| {
+
+    var header_count: usize = 0;
+    while (true) {
+        const header = (reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => return writeResponse(io, stream, "431 Request Header Fields Too Large", "text/plain; charset=utf-8", "Request Header Fields Too Large", true, ""),
+            else => return err,
+        }) orelse break;
         if (std.mem.trim(u8, header, "\r\n").len == 0) break;
-    }
-
-    const request = parseRequest(request_line) orelse {
-        return writeResponse(io, stream, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed", true);
-    };
-    const send_body = request.method == .get;
-
-    if (std.mem.startsWith(u8, request.target, live_endpoint)) {
-        return handleLivePoll(state, stream, allocator, request.target, send_body);
-    }
-
-    if (state.watch_on_request) state.checkForChanges();
-
-    const file_path = routeToFile(allocator, request.target) catch |err| switch (err) {
-        error.BadRequest => return writeResponse(io, stream, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request", send_body),
-        else => |e| return e,
-    };
-
-    state.files.lockSharedUncancelable(io);
-    var locked = true;
-    defer if (locked) state.files.unlockShared(io);
-
-    // While the build is broken, every page shows what went wrong.
-    if (state.error_html) |page| {
-        if (std.mem.startsWith(u8, contentType(file_path), "text/html") or std.fs.path.extension(file_path).len == 0) {
-            const copy = try allocator.dupe(u8, page);
-            state.files.unlockShared(io);
-            locked = false;
-            return writeResponse(io, stream, "500 Internal Server Error", "text/html; charset=utf-8", copy, send_body);
+        header_count += 1;
+        if (header_count > max_headers) {
+            return writeResponse(io, stream, "431 Request Header Fields Too Large", "text/plain; charset=utf-8", "Too Many Headers", true, "");
         }
     }
 
-    var served_path = file_path;
-    var bytes_opt = readOutput(state, allocator, served_path);
-    // Clean URL fallback: `/blog/post` -> `blog/post/index.html`
-    if (bytes_opt == null and !std.mem.endsWith(u8, file_path, "index.html")) {
-        served_path = try std.fmt.allocPrint(allocator, "{s}/index.html", .{file_path});
-        bytes_opt = readOutput(state, allocator, served_path);
+    const request = switch (parseRequest(request_line)) {
+        .ok => |r| r,
+        .bad_request => return writeResponse(io, stream, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request", true, ""),
+        .method_not_allowed => return writeResponse(io, stream, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed", true, "Allow: GET, HEAD\r\n"),
+    };
+    const send_body = request.method == .get;
+
+    if (isLiveEndpoint(request.target)) {
+        return handleLivePoll(state, stream, request.target, send_body, inline_mode);
     }
-    const not_found_page: ?[]const u8 = if (bytes_opt == null) readOutput(state, allocator, "404.html") else null;
-    state.files.unlockShared(io);
+
+    if (state.watch_on_request) state.checkForChangesThrottled();
+
+    const file_path = routeToFile(allocator, request.target) catch |err| switch (err) {
+        error.BadRequest => return writeResponse(io, stream, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request", send_body, ""),
+        else => |e| return e,
+    };
+
+    if (isInternalOutputFile(file_path)) {
+        return writeResponse(io, stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found", send_body, "");
+    }
+
+    state.files_lock.lockSharedUncancelable(io);
+    var locked = true;
+    defer if (locked) state.files_lock.unlockShared(io);
+
+    var token_buf: [48]u8 = undefined;
+    const token = state.currentToken(&token_buf);
+
+    if (state.error_html) |page| {
+        const ct = contentType(file_path);
+        if (std.mem.startsWith(u8, ct, "text/html") or std.mem.eql(u8, ct, "application/octet-stream")) {
+            const copy = try allocator.dupe(u8, page);
+            state.files_lock.unlockShared(io);
+            locked = false;
+            return writeResponse(io, stream, "500 Internal Server Error", "text/html; charset=utf-8", copy, send_body, "");
+        }
+    }
+
+    const bytes_opt = try readOutput(state, allocator, file_path);
+    if (bytes_opt == null and !std.mem.endsWith(u8, file_path, "index.html")) {
+        const dir_index = try std.fmt.allocPrint(allocator, "{s}/index.html", .{file_path});
+        if (fsutil.pathExists(state.out_dir, io, dir_index)) {
+            state.files_lock.unlockShared(io);
+            locked = false;
+            const query_pos = std.mem.indexOfScalar(u8, request.target, '?') orelse request.target.len;
+            const path_part = std.mem.trimEnd(u8, request.target[0..query_pos], "/");
+            const location = try std.fmt.allocPrint(allocator, "Location: {s}/{s}\r\n", .{ path_part, request.target[query_pos..] });
+            return writeResponse(io, stream, "302 Found", "text/plain; charset=utf-8", "", send_body, location);
+        }
+    }
+    const not_found_page: ?[]const u8 = if (bytes_opt == null) try readOutput(state, allocator, "404.html") else null;
+    state.files_lock.unlockShared(io);
     locked = false;
 
     const bytes = bytes_opt orelse {
-        const body = try injectLiveReload(allocator, not_found_page orelse "<!doctype html><html><body><h1>404 Not Found</h1></body></html>");
-        return writeResponse(io, stream, "404 Not Found", "text/html; charset=utf-8", body, send_body);
+        const body = try injectLiveReload(allocator, not_found_page orelse "<!doctype html><html><body><h1>404 Not Found</h1></body></html>", token);
+        return writeResponse(io, stream, "404 Not Found", "text/html; charset=utf-8", body, send_body, "");
     };
 
-    const ct = contentType(served_path);
-    const body = if (std.mem.startsWith(u8, ct, "text/html")) try injectLiveReload(allocator, bytes) else bytes;
-    try writeResponse(io, stream, "200 OK", ct, body, send_body);
+    const content_type = contentType(file_path);
+    const body = if (std.mem.startsWith(u8, content_type, "text/html")) try injectLiveReload(allocator, bytes, token) else bytes;
+    try writeResponse(io, stream, "200 OK", content_type, body, send_body, "");
 }
 
-fn readOutput(state: *DevState, allocator: std.mem.Allocator, path: []const u8) ?[]const u8 {
-    return fsutil.readFileAlloc(state.out_dir, state.io, path, allocator, max_file_bytes) catch null;
+fn isInternalOutputFile(path: []const u8) bool {
+    return std.mem.eql(u8, path, fsutil.output_marker) or std.mem.eql(u8, path, incremental.manifest_file);
 }
 
-const live_endpoint = "/__cairn_live";
+fn isLiveEndpoint(target: []const u8) bool {
+    return std.mem.eql(u8, target, live_endpoint) or std.mem.startsWith(u8, target, live_endpoint ++ "?");
+}
 
-/// `GET /__cairn_live?v=<id>` answers immediately when the site has been rebuilt
-/// since `<id>` (or when no id is given), and otherwise waits for the next build.
-fn handleLivePoll(state: *DevState, stream: std.Io.net.Stream, allocator: std.mem.Allocator, target: []const u8, send_body: bool) !void {
-    const io = state.io;
-    const seen: ?u64 = if (std.mem.indexOf(u8, target, "v=")) |idx|
-        std.fmt.parseInt(u64, std.mem.trim(u8, target[idx + 2 ..], " \r\n&"), 10) catch null
-    else
-        null;
+fn readOutput(state: *DevState, allocator: std.mem.Allocator, path: []const u8) !?[]const u8 {
+    return fsutil.readFileAlloc(state.out_dir, state.io, path, allocator, max_file_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
 
-    var waited_ms: u64 = 0;
-    while (seen != null and state.build_id.load(.acquire) == seen.? and waited_ms < long_poll_ms) : (waited_ms += 50) {
-        if (state.watch_on_request) state.checkForChanges();
-        try io.sleep(.fromMilliseconds(50), .awake);
+fn parseQueryParam(target: []const u8, name: []const u8) ?[]const u8 {
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse return null;
+    var it = std.mem.splitScalar(u8, target[q + 1 ..], '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], name)) return pair[eq + 1 ..];
     }
-    const body = try std.fmt.allocPrint(allocator, "{d}", .{state.build_id.load(.acquire)});
-    try writeResponse(io, stream, "200 OK", "text/plain; charset=utf-8", body, send_body);
+    return null;
 }
 
-const live_reload_script =
-    \\<script>
-    \\(function(){var v=null;function poll(){
-    \\fetch('/__cairn_live?v='+(v===null?'':v),{cache:'no-store'}).then(function(r){return r.text()}).then(function(t){
-    \\if(v===null){v=t}else if(t!==v){location.reload();return}poll();
-    \\}).catch(function(){setTimeout(poll,1000)});
-    \\}poll();})();
-    \\</script>
-;
+fn handleLivePoll(state: *DevState, stream: std.Io.net.Stream, target: []const u8, send_body: bool, inline_mode: bool) !void {
+    const io = state.io;
+    const seen = parseQueryParam(target, "v");
 
-fn injectLiveReload(allocator: std.mem.Allocator, page: []const u8) ![]const u8 {
-    const insert_at = std.mem.lastIndexOf(u8, page, "</body>") orelse page.len;
+    var token_buf: [48]u8 = undefined;
+    if (!inline_mode and seen != null) {
+        var waited_ms: u64 = 0;
+        while (waited_ms < long_poll_ms) : (waited_ms += 50) {
+            if (!std.mem.eql(u8, state.currentToken(&token_buf), seen.?)) break;
+            if (state.watch_on_request) state.checkForChangesThrottled();
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+    }
+    const token = state.currentToken(&token_buf);
+    try writeResponse(io, stream, "200 OK", "text/plain; charset=utf-8", token, send_body, "");
+}
+
+fn appendLiveReloadScript(out: *std.ArrayList(u8), allocator: std.mem.Allocator, token: []const u8) !void {
+    try out.print(allocator,
+        \\<script>
+        \\(function(){{var v='{s}';function poll(){{
+        \\fetch('/__cairn_live?v='+encodeURIComponent(v),{{cache:'no-store'}}).then(function(r){{
+        \\if(!r.ok)throw new Error(r.status);return r.text();
+        \\}}).then(function(t){{
+        \\if(t!==v){{location.reload();return}}poll();
+        \\}}).catch(function(){{setTimeout(poll,1000)}});
+        \\}}poll();}})();
+        \\</script>
+    , .{token});
+}
+
+fn lastIndexOfBodyClose(page: []const u8) ?usize {
+    const tag = "</body>";
+    if (page.len < tag.len) return null;
+    var i: usize = page.len - tag.len;
+    while (true) {
+        if (std.ascii.eqlIgnoreCase(page[i .. i + tag.len], tag)) return i;
+        if (i == 0) return null;
+        i -= 1;
+    }
+}
+
+fn injectLiveReload(allocator: std.mem.Allocator, page: []const u8, token: []const u8) ![]const u8 {
+    const insert_at = lastIndexOfBodyClose(page) orelse page.len;
     var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(allocator, page.len + live_reload_script.len + 1);
-    out.appendSliceAssumeCapacity(page[0..insert_at]);
-    out.appendSliceAssumeCapacity(live_reload_script);
-    out.appendAssumeCapacity('\n');
-    out.appendSliceAssumeCapacity(page[insert_at..]);
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, page.len + token.len + 280);
+    try out.appendSlice(allocator, page[0..insert_at]);
+    try appendLiveReloadScript(&out, allocator, token);
+    try out.append(allocator, '\n');
+    try out.appendSlice(allocator, page[insert_at..]);
     return out.toOwnedSlice(allocator);
 }
 
-fn renderErrorPage(allocator: std.mem.Allocator, err_name: []const u8, report: []const u8) ![]u8 {
+fn renderErrorPage(allocator: std.mem.Allocator, err_name: []const u8, report: []const u8, token: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator,
         \\<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Build failed · Cairn</title>
         \\<style>body{margin:0;padding:2rem;background:#1b1f24;color:#e6edf3;font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}
         \\h1{color:#ff7b72;font-size:1.2rem}pre{white-space:pre-wrap;background:#0d1117;padding:1rem;border-radius:8px;border:1px solid #30363d}
-        \\p{color:#8b949e}</style></head><body><h1>Build failed:
+        \\p{color:#8b949e}</style></head><body><h1>Build failed: 
     );
-    try out.append(allocator, ' ');
     try html.appendEscaped(&out, allocator, err_name);
     try out.appendSlice(allocator, "</h1><pre>");
     try html.appendEscaped(&out, allocator, if (report.len > 0) report else "No diagnostics were reported.");
     try out.appendSlice(allocator, "</pre><p>Fix the problem and save; this page reloads automatically.</p>\n");
-    try out.appendSlice(allocator, live_reload_script);
+    try appendLiveReloadScript(&out, allocator, token);
     try out.appendSlice(allocator, "\n</body></html>\n");
     return out.toOwnedSlice(allocator);
 }
 
 const Request = struct { method: enum { get, head }, target: []const u8 };
+const ParseResult = union(enum) { ok: Request, bad_request, method_not_allowed };
 
-fn parseRequest(line: []const u8) ?Request {
+fn parseRequest(line: []const u8) ParseResult {
     var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r\n"), ' ');
-    const method = parts.next() orelse return null;
-    const target = parts.next() orelse return null;
-    if (std.mem.eql(u8, method, "GET")) return .{ .method = .get, .target = target };
-    if (std.mem.eql(u8, method, "HEAD")) return .{ .method = .head, .target = target };
-    return null;
+    const method = parts.next() orelse return .bad_request;
+    const target = parts.next() orelse return .bad_request;
+    if (method.len == 0 or target.len == 0 or target[0] != '/') return .bad_request;
+    if (std.mem.eql(u8, method, "GET")) return .{ .ok = .{ .method = .get, .target = target } };
+    if (std.mem.eql(u8, method, "HEAD")) return .{ .ok = .{ .method = .head, .target = target } };
+    return .method_not_allowed;
 }
 
 pub fn routeToFile(allocator: std.mem.Allocator, target: []const u8) ![]const u8 {
-    const no_query = if (std.mem.indexOfScalar(u8, target, '?')) |idx| target[0..idx] else target;
-    const no_fragment = if (std.mem.indexOfScalar(u8, no_query, '#')) |idx| no_query[0..idx] else no_query;
-    const clean = std.mem.trimStart(u8, no_fragment, "/");
-    const decoded = percentDecodePath(allocator, clean) catch return error.BadRequest;
-    if (hasUnsafePathSegment(decoded)) {
-        allocator.free(decoded);
-        return error.BadRequest;
-    }
+    const cut = std.mem.indexOfAny(u8, target, "?#") orelse target.len;
+    const clean = std.mem.trimStart(u8, target[0..cut], "/");
+    const decoded = try percentDecodePath(allocator, clean);
+    errdefer allocator.free(decoded);
     if (decoded.len == 0) {
         allocator.free(decoded);
         return allocator.dupe(u8, "index.html");
     }
+    const trimmed = std.mem.trimEnd(u8, decoded, "/");
+    if (trimmed.len == 0 or !fsutil.isSafeRelativePath(trimmed)) return error.BadRequest;
     if (std.mem.endsWith(u8, decoded, "/")) {
-        const result = try std.fmt.allocPrint(allocator, "{s}index.html", .{decoded});
+        const result = try std.fmt.allocPrint(allocator, "{s}/index.html", .{trimmed});
         allocator.free(decoded);
         return result;
     }
     return decoded;
-}
-
-fn hasUnsafePathSegment(path: []const u8) bool {
-    if (std.fs.path.isAbsolute(path)) return true;
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |segment| {
-        if (std.mem.eql(u8, segment, "..") or std.mem.eql(u8, segment, ".")) return true;
-        for (segment) |ch| if (ch < 0x20 or ch == '\\') return true;
-    }
-    return false;
 }
 
 fn percentDecodePath(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
@@ -394,13 +467,23 @@ fn hexVal(ch: u8) ?u8 {
     return null;
 }
 
-fn writeResponse(io: std.Io, stream: std.Io.net.Stream, status: []const u8, content_type: []const u8, body: []const u8, include_body: bool) !void {
+fn writeResponse(
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    status: []const u8,
+    content_type: []const u8,
+    body: []const u8,
+    include_body: bool,
+    extra_headers: []const u8,
+) !void {
     var buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &buffer);
     const w = &writer.interface;
-    try w.print("HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", .{ status, content_type, body.len });
-    // writeAll: a single write() may send only part of a large body.
-    if (include_body) try w.writeAll(body);
+    try w.print(
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{s}\r\n",
+        .{ status, content_type, body.len, extra_headers },
+    );
+    if (include_body and body.len > 0) try w.writeAll(body);
     try w.flush();
 }
 
@@ -445,42 +528,46 @@ fn contentType(path: []const u8) []const u8 {
     return types.get(std.ascii.lowerString(&lower_buf, ext)) orelse "application/octet-stream";
 }
 
-/// Fingerprint of every source file's path, size and mtime.
+/// Order-independent fingerprint of every source file's path, size, and mtime.
 fn computeSourceStamp(io: std.Io, site_root: []const u8) !u64 {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
 
-    var hasher = std.hash.Wyhash.init(0);
+    var acc_xor: u64 = 0;
+    var acc_sum: u64 = 0;
     var root_dir = try fsutil.openDirPath(io, site_root, .{ .iterate = true });
     defer root_dir.close(io);
 
     if (root_dir.statFile(io, "cairn.toml", .{})) |st| {
-        hashU64(&hasher, fsutil.hashFileStat("cairn.toml", st));
+        const h = fsutil.hashFileStat("cairn.toml", st);
+        acc_xor ^= h;
+        acc_sum +%= h;
     } else |_| {}
 
-    for (watch.source_dirs) |wd| {
-        var sub = root_dir.openDir(io, wd, .{ .iterate = true }) catch continue;
+    for (watch.source_dirs) |source_dir| {
+        var sub = root_dir.openDir(io, source_dir, .{ .iterate = true }) catch continue;
         defer sub.close(io);
         var walker = sub.walk(scratch) catch continue;
         defer walker.deinit();
-        // The walk order is stable for an unchanged directory, which is all a change detector needs.
         while (walker.next(io) catch null) |entry| {
             if (entry.kind == .directory) continue;
             const rel = paths.toUrlPath(scratch, entry.path) catch continue;
             if (paths.hasAnyHiddenSegment(rel)) continue;
             const st = sub.statFile(io, entry.path, .{}) catch continue;
-            hasher.update(wd);
-            hashU64(&hasher, fsutil.hashFileStat(rel, st));
+            if (st.kind == .directory) continue;
+            var h = std.hash.Wyhash.init(0);
+            h.update(source_dir);
+            h.update(&.{0});
+            var stat_buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &stat_buf, fsutil.hashFileStat(rel, st), .little);
+            h.update(&stat_buf);
+            const digest = h.final();
+            acc_xor ^= digest;
+            acc_sum +%= digest;
         }
     }
-    return hasher.final();
-}
-
-fn hashU64(hasher: *std.hash.Wyhash, v: u64) void {
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, v, .little);
-    hasher.update(&buf);
+    return acc_xor ^ (acc_sum *% 0x9E3779B97F4A7C15);
 }
 
 fn elapsedMs(start_ts: std.Io.Timestamp, end_ts: std.Io.Timestamp) u64 {
@@ -519,11 +606,16 @@ test "content types and live reload injection" {
     try std.testing.expectEqualStrings("application/octet-stream", contentType("LICENSE"));
 
     const gpa = std.testing.allocator;
-    const page = try injectLiveReload(gpa, "<html><body><p>x</p></body></html>");
+    const page = try injectLiveReload(gpa, "<html><body><p>x</p></BODY></html>", "abc-1");
     defer gpa.free(page);
-    try std.testing.expect(std.mem.indexOf(u8, page, "__cairn_live").? < std.mem.indexOf(u8, page, "</body>").?);
+    try std.testing.expect(std.mem.indexOf(u8, page, "__cairn_live").? < std.mem.indexOf(u8, page, "</BODY>").?);
 
-    const err_page = try renderErrorPage(gpa, "BuildFailed", "error[x]: layouts/a.html:1: <oops>");
+    const err_page = try renderErrorPage(gpa, "BuildFailed", "error[x]: layouts/a.html:1: <oops>", "abc-1");
     defer gpa.free(err_page);
     try std.testing.expect(std.mem.indexOf(u8, err_page, "&lt;oops&gt;") != null);
+
+    try std.testing.expect(isLiveEndpoint("/__cairn_live"));
+    try std.testing.expect(isLiveEndpoint("/__cairn_live?v=1"));
+    try std.testing.expect(!isLiveEndpoint("/__cairn_live_other"));
+    try std.testing.expectEqualStrings("abc-2", parseQueryParam("/__cairn_live?x=1&v=abc-2&y=3", "v").?);
 }

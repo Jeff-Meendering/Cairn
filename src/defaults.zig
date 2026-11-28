@@ -269,7 +269,7 @@ pub const search_html =
 
 pub const shortcode_figure_html =
     \\<figure{% if class %} class="{{ class }}"{% endif %}>
-    \\  {% if link %}<a href="{{ link }}">{% endif %}<img src="{{ src }}" alt="{{ alt | default(caption) | default('') }}" loading="lazy">{% if link %}</a>{% endif %}
+    \\  {% if link %}<a href="{{ link | rel_url if link | starts_with('/') else link }}">{% endif %}<img src="{{ src | rel_url if src | starts_with('/') else src }}" alt="{{ alt | default(caption) | default('') }}" loading="lazy">{% if link %}</a>{% endif %}
     \\  {% if caption %}<figcaption>{{ caption }}</figcaption>{% endif %}
     \\</figure>
 ;

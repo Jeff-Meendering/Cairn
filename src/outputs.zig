@@ -33,8 +33,27 @@ pub const SearchRecord = struct {
 
 pub const max_feed_items = 50;
 
-/// RSS 2.0 feed. `items` should already be in the order they are to appear
-/// (newest first); only the first `max_feed_items` are written.
+fn appendXmlEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
+    var start: usize = 0;
+    for (text, 0..) |ch, i| {
+        const illegal_ctrl = ch < 0x20 and ch != '\t' and ch != '\n' and ch != '\r';
+        const esc: ?[]const u8 = switch (ch) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            else => if (illegal_ctrl) "" else null,
+        };
+        if (esc) |rep| {
+            if (i > start) try out.appendSlice(allocator, text[start..i]);
+            if (rep.len > 0) try out.appendSlice(allocator, rep);
+            start = i + 1;
+        }
+    }
+    if (start < text.len) try out.appendSlice(allocator, text[start..]);
+}
+
 pub fn generateRss(
     allocator: std.mem.Allocator,
     config: Config,
@@ -45,49 +64,57 @@ pub fn generateRss(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    const site_link = try config.absUrl(allocator, try std.fmt.allocPrint(allocator, "{s}/", .{config.base_path}));
+    const channel_rel = if (std.mem.lastIndexOfScalar(u8, feed_url, '/')) |slash| feed_url[0 .. slash + 1] else "/";
+    const site_link = try config.absUrl(allocator, channel_rel);
+    defer allocator.free(site_link);
     const self_link = try config.absUrl(allocator, feed_url);
+    defer allocator.free(self_link);
 
     try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     try out.appendSlice(allocator, "<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n<channel>\n");
     try out.appendSlice(allocator, "  <title>");
-    try html.appendEscaped(&out, allocator, feed_title);
+    try appendXmlEscaped(&out, allocator, feed_title);
     try out.appendSlice(allocator, "</title>\n  <link>");
-    try html.appendEscaped(&out, allocator, site_link);
+    try appendXmlEscaped(&out, allocator, site_link);
     try out.appendSlice(allocator, "</link>\n  <description>");
-    try html.appendEscaped(&out, allocator, if (config.description.len > 0) config.description else feed_title);
+    try appendXmlEscaped(&out, allocator, if (config.description.len > 0) config.description else feed_title);
     try out.appendSlice(allocator, "</description>\n  <language>");
-    try html.appendEscaped(&out, allocator, config.language);
+    try appendXmlEscaped(&out, allocator, config.language);
     try out.appendSlice(allocator, "</language>\n  <generator>Cairn</generator>\n");
-    // Derived from content (not the wall clock) so unchanged sites produce identical feeds.
+    // Derived from content (not wall clock) for reproducible builds.
     for (items) |item| {
         if (item.date) |d| {
+            const rfc = try d.toRfc822(allocator);
+            defer allocator.free(rfc);
             try out.appendSlice(allocator, "  <lastBuildDate>");
-            try out.appendSlice(allocator, try d.toRfc822(allocator));
+            try out.appendSlice(allocator, rfc);
             try out.appendSlice(allocator, "</lastBuildDate>\n");
             break;
         }
     }
     try out.appendSlice(allocator, "  <atom:link href=\"");
-    try html.appendEscaped(&out, allocator, self_link);
+    try appendXmlEscaped(&out, allocator, self_link);
     try out.appendSlice(allocator, "\" rel=\"self\" type=\"application/rss+xml\" />\n");
 
     for (items[0..@min(items.len, max_feed_items)]) |item| {
         const abs = try config.absUrl(allocator, item.url);
+        defer allocator.free(abs);
         try out.appendSlice(allocator, "  <item>\n    <title>");
-        try html.appendEscaped(&out, allocator, item.title);
+        try appendXmlEscaped(&out, allocator, item.title);
         try out.appendSlice(allocator, "</title>\n    <link>");
-        try html.appendEscaped(&out, allocator, abs);
+        try appendXmlEscaped(&out, allocator, abs);
         try out.appendSlice(allocator, "</link>\n    <guid isPermaLink=\"true\">");
-        try html.appendEscaped(&out, allocator, abs);
+        try appendXmlEscaped(&out, allocator, abs);
         try out.appendSlice(allocator, "</guid>\n");
         if (item.date) |d| {
+            const rfc = try d.toRfc822(allocator);
+            defer allocator.free(rfc);
             try out.appendSlice(allocator, "    <pubDate>");
-            try out.appendSlice(allocator, try d.toRfc822(allocator));
+            try out.appendSlice(allocator, rfc);
             try out.appendSlice(allocator, "</pubDate>\n");
         }
         try out.appendSlice(allocator, "    <description>");
-        try html.appendEscaped(&out, allocator, if (item.description.len > 0) item.description else item.content_html);
+        try appendXmlEscaped(&out, allocator, if (item.description.len > 0) item.description else item.content_html);
         try out.appendSlice(allocator, "</description>\n  </item>\n");
     }
 
@@ -102,12 +129,16 @@ pub fn generateSitemap(allocator: std.mem.Allocator, config: Config, entries: []
     try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     try out.appendSlice(allocator, "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
     for (entries) |entry| {
+        const abs = try config.absUrl(allocator, entry.url);
+        defer allocator.free(abs);
         try out.appendSlice(allocator, "  <url>\n    <loc>");
-        try html.appendEscaped(&out, allocator, try config.absUrl(allocator, entry.url));
+        try appendXmlEscaped(&out, allocator, abs);
         try out.appendSlice(allocator, "</loc>\n");
         if (entry.lastmod) |d| {
+            const ds = try d.formatDate(allocator);
+            defer allocator.free(ds);
             try out.appendSlice(allocator, "    <lastmod>");
-            try out.appendSlice(allocator, try d.formatDate(allocator));
+            try out.appendSlice(allocator, ds);
             try out.appendSlice(allocator, "</lastmod>\n");
         }
         try out.appendSlice(allocator, "  </url>\n");
@@ -120,7 +151,6 @@ pub fn generateRobotsTxt(allocator: std.mem.Allocator, config: Config) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "User-agent: *\nAllow: /\n");
-    // The Sitemap directive requires an absolute URL, so it needs a base_url.
     if (config.enable_sitemap and config.base_url.len > 0) {
         try out.print(allocator, "Sitemap: {s}/sitemap.xml\n", .{config.base_url});
     }
@@ -130,7 +160,6 @@ pub fn generateRobotsTxt(allocator: std.mem.Allocator, config: Config) ![]u8 {
 pub fn generateSearchIndex(allocator: std.mem.Allocator, records: []const SearchRecord) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    // Reserve once: the index is dominated by page bodies and can reach tens of megabytes.
     var estimate: usize = 2;
     for (records) |rec| estimate += rec.body.len + rec.title.len + rec.url.len + rec.description.len + 160;
     try out.ensureTotalCapacity(allocator, estimate + estimate / 16);
@@ -146,6 +175,7 @@ pub fn generateSearchIndex(allocator: std.mem.Allocator, records: []const Search
         try out.appendSlice(allocator, ",\"date\":");
         if (rec.date) |d| {
             const ds = try d.formatDate(allocator);
+            defer allocator.free(ds);
             try json_value.appendJsonString(&out, allocator, ds);
         } else {
             try out.appendSlice(allocator, "\"\"");
@@ -185,23 +215,15 @@ pub fn generateAliasRedirect(allocator: std.mem.Allocator, target_url: []const u
     return out.toOwnedSlice(allocator);
 }
 
-/// Conservative HTML minifier.
-///
-/// * Runs of whitespace collapse to a single space. The space is only removed
-///   entirely next to block-level tags, where it cannot affect rendering, so
-///   `<b>bold</b> text` never becomes `<b>bold</b>text`.
-/// * `<pre>`, `<script>`, `<style>` and `<textarea>` are copied byte-for-byte up
-///   to their closing tag.
-/// * Comments are dropped (conditional comments are kept).
+/// Conservative HTML minifier: collapses whitespace (dropping it next to block tags),
+/// preserves `<pre>`/`<script>`/`<style>`/`<textarea>`, and strips non-conditional comments.
 pub fn minifyHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, src.len);
 
     var i: usize = 0;
-    // True while whitespace is insignificant (document start, right after a block tag).
     var skip_ws = true;
-    // `out.items.len` right after the most recent collapsed space, if it is still last.
     var space_end: usize = std.math.maxInt(usize);
 
     while (i < src.len) {
@@ -209,7 +231,14 @@ pub fn minifyHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
 
         if (ch == '<') {
             if (std.mem.startsWith(u8, src[i..], "<!--")) {
-                const end = if (std.mem.indexOfPos(u8, src, i + 4, "-->")) |e| e + 3 else src.len;
+                const end = if (std.mem.startsWith(u8, src[i..], "<!-->"))
+                    i + 5
+                else if (std.mem.startsWith(u8, src[i..], "<!--->"))
+                    i + 6
+                else if (std.mem.indexOfPos(u8, src, i + 4, "-->")) |e|
+                    e + 3
+                else
+                    src.len;
                 if (std.mem.startsWith(u8, src[i..], "<!--[") or std.mem.startsWith(u8, src[i..], "<!--<![")) {
                     try out.appendSlice(allocator, src[i..end]);
                     skip_ws = false;
@@ -224,7 +253,6 @@ pub fn minifyHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
                 const closing = tag.len > 1 and tag[1] == '/';
                 const block = isBlockTag(name);
 
-                // Whitespace before a block-level tag is never rendered.
                 if (block and out.items.len == space_end) out.items.len -= 1;
                 try out.appendSlice(allocator, tag);
                 i = gt + 1;
@@ -238,7 +266,6 @@ pub fn minifyHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
                     try out.appendSlice(allocator, src[i..close_end]);
                     i = close_end;
                 }
-                // Invisible elements leave the surrounding whitespace state untouched.
                 if (!isTransparentTag(name)) skip_ws = block;
                 continue;
             }
@@ -249,7 +276,7 @@ pub fn minifyHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
             if (!skip_ws) {
                 try out.append(allocator, ' ');
                 space_end = out.items.len;
-                skip_ws = true; // further whitespace would be redundant
+                skip_ws = true;
             }
             continue;
         }
@@ -259,27 +286,30 @@ pub fn minifyHtml(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
         i += 1;
     }
 
-    // Trailing whitespace at the end of the document is insignificant.
     if (out.items.len == space_end) out.items.len -= 1;
     return out.toOwnedSlice(allocator);
 }
 
-/// Index of the `>` that closes the tag starting at `start`, honouring quoted
-/// attribute values. Returns null when `<` does not begin a tag.
 fn findTagEnd(src: []const u8, start: usize) ?usize {
     if (start + 1 >= src.len) return null;
     const next = src[start + 1];
     if (!std.ascii.isAlphabetic(next) and next != '/' and next != '!' and next != '?') return null;
     var quote: u8 = 0;
+    var expect_value = false;
     var i = start + 1;
     while (i < src.len) : (i += 1) {
         const c = src[i];
         if (quote != 0) {
             if (c == quote) quote = 0;
-        } else if (c == '"' or c == '\'') {
+        } else if (c == '=') {
+            expect_value = true;
+        } else if (expect_value and (c == '"' or c == '\'')) {
             quote = c;
+            expect_value = false;
         } else if (c == '>') {
             return i;
+        } else if (!std.ascii.isWhitespace(c)) {
+            expect_value = false;
         }
     }
     return null;
@@ -324,7 +354,10 @@ fn indexOfClosingTag(src: []const u8, start: usize, name: []const u8) ?usize {
     var i = start;
     while (std.mem.indexOfPos(u8, src, i, "</")) |pos| {
         const rest = src[pos + 2 ..];
-        if (rest.len >= name.len and std.ascii.eqlIgnoreCase(rest[0..name.len], name)) return pos;
+        if (rest.len > name.len and std.ascii.eqlIgnoreCase(rest[0..name.len], name)) {
+            const after = rest[name.len];
+            if (after == '>' or after == '/' or std.ascii.isWhitespace(after)) return pos;
+        }
         i = pos + 2;
     }
     return null;

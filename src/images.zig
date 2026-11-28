@@ -1,16 +1,11 @@
-//! Build-time image handling: intrinsic dimensions for `<img>` tags and
-//! resized copies of PNG/JPEG files.
-//!
-//! Workers only *register* what they need (reading a file header at most);
-//! the pixel work runs afterwards as its own parallel stage and is skipped
-//! entirely when the output from a previous build is still current.
+//! Build-time image probing and parallel PNG/JPEG resizing.
 const std = @import("std");
 const fsutil = @import("fsutil.zig");
 const image = @import("image/image.zig");
 const incremental = @import("incremental.zig");
 const pool_mod = @import("pool.zig");
 
-/// Bump when resizing or encoding changes, so cached variants are regenerated.
+/// Bump when resizing or encoding changes to invalidate cached variants.
 const pipeline_version = 1;
 
 pub const Variant = struct {
@@ -25,6 +20,7 @@ pub const Job = struct {
     root: []const u8,
     rel: []const u8,
     dest_path: []const u8,
+    url: []const u8,
     width: u32,
     quality: u8,
     hash: u64,
@@ -33,12 +29,9 @@ pub const Job = struct {
 };
 
 const Source = struct {
-    /// Directory the file lives in (static dir or content dir) and its path inside it.
     root: []const u8,
     rel: []const u8,
-    /// Where the original is published, relative to the output root.
     dest_path: []const u8,
-    /// Size + mtime fingerprint of the source file.
     hash: u64,
     probed: bool = false,
     info: ?image.Info = null,
@@ -50,11 +43,8 @@ pub const Pipeline = struct {
     base_path: []const u8,
     quality: u8,
     mutex: std.Io.Mutex = .init,
-    /// Published URL -> source file, for every image the site ships.
     sources: std.StringHashMapUnmanaged(Source) = .empty,
-    /// Output path -> resize job.
     jobs: std.StringArrayHashMapUnmanaged(Job) = .empty,
-    /// Paths templates asked for that are not images of this site.
     unknown: std.StringArrayHashMapUnmanaged(void) = .empty,
 
     pub fn init(io: std.Io, base_path: []const u8, quality: u8) Pipeline {
@@ -78,37 +68,65 @@ pub const Pipeline = struct {
         return false;
     }
 
-    /// Register a published image. Not thread-safe: call before any worker starts.
+    /// Register a published image before worker threads start.
     pub fn addSource(self: *Pipeline, url: []const u8, root: []const u8, rel: []const u8, dest_path: []const u8, hash: u64) !void {
         if (!isImagePath(rel)) return;
         try self.sources.put(self.arena.allocator(), url, .{ .root = root, .rel = rel, .dest_path = dest_path, .hash = hash });
     }
 
-    /// Accepts a published URL ("/img/a.jpg", a resource's `url`) or a path
-    /// relative to static/ ("img/a.jpg").
-    fn findSource(self: *Pipeline, path: []const u8) ?struct { url: []const u8, source: *Source } {
+    fn stripSuffix(path: []const u8) []const u8 {
+        const cut = std.mem.indexOfAny(u8, path, "?#") orelse path.len;
+        return path[0..cut];
+    }
+
+    fn findSource(self: *Pipeline, raw_path: []const u8) ?struct { url: []const u8, source: *Source } {
+        const path = stripSuffix(raw_path);
         if (self.sources.getEntry(path)) |entry| return .{ .url = entry.key_ptr.*, .source = entry.value_ptr };
+        const trimmed = std.mem.trimStart(u8, path, "/");
         var buf: [1024]u8 = undefined;
-        const prefixed = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.base_path, std.mem.trimStart(u8, path, "/") }) catch return null;
-        if (self.sources.getEntry(prefixed)) |entry| return .{ .url = entry.key_ptr.*, .source = entry.value_ptr };
+        if (std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.base_path, trimmed })) |prefixed| {
+            if (self.sources.getEntry(prefixed)) |entry| return .{ .url = entry.key_ptr.*, .source = entry.value_ptr };
+        } else |_| {
+            const prefixed = std.fmt.allocPrint(std.heap.smp_allocator, "{s}/{s}", .{ self.base_path, trimmed }) catch return null;
+            defer std.heap.smp_allocator.free(prefixed);
+            if (self.sources.getEntry(prefixed)) |entry| return .{ .url = entry.key_ptr.*, .source = entry.value_ptr };
+        }
         return null;
     }
 
-    fn probe(self: *Pipeline, source: *Source) ?image.Info {
-        if (source.probed) return source.info;
-        source.probed = true;
-        source.info = self.readInfo(source) catch null;
-        return source.info;
+    fn probeUnlocked(self: *Pipeline, key: []const u8) ?image.Info {
+        self.mutex.lockUncancelable(self.io);
+        const src_ptr = self.sources.getPtr(key) orelse {
+            self.mutex.unlock(self.io);
+            return null;
+        };
+        if (src_ptr.probed) {
+            const cached = src_ptr.info;
+            self.mutex.unlock(self.io);
+            return cached;
+        }
+        const root = src_ptr.root;
+        const rel = src_ptr.rel;
+        self.mutex.unlock(self.io);
+
+        const probed = self.readInfo(root, rel) catch null;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.sources.getPtr(key)) |s| {
+            s.probed = true;
+            s.info = probed;
+        }
+        return probed;
     }
 
-    fn readInfo(self: *Pipeline, source: *const Source) !?image.Info {
-        var dir = try fsutil.openDirPath(self.io, source.root, .{});
+    fn readInfo(self: *Pipeline, root: []const u8, rel: []const u8) !?image.Info {
+        var dir = try fsutil.openDirPath(self.io, root, .{});
         defer dir.close(self.io);
-        var file = try dir.openFile(self.io, source.rel, .{});
+        var file = try dir.openFile(self.io, rel, .{});
         defer file.close(self.io);
         const size = (try file.stat(self.io)).size;
 
-        // Dimensions sit near the start; only unusually large metadata needs a second, bigger read.
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
         var reader = file.reader(self.io, &.{});
@@ -116,63 +134,83 @@ pub const Pipeline = struct {
         const head = try reader.interface.readAlloc(scratch.allocator(), head_len);
         if (image.probe(head)) |found| return found;
         if (size <= head_len or size > 64 * 1024 * 1024) return null;
-        const whole = try fsutil.readFileAlloc(dir, self.io, source.rel, scratch.allocator(), 64 * 1024 * 1024);
+        const whole = try fsutil.readFileAlloc(dir, self.io, rel, scratch.allocator(), 64 * 1024 * 1024);
         return image.probe(whole);
     }
 
-    /// Dimensions of a published image, or null when unknown. Thread-safe.
-    /// SVG is reported too; callers decide whether fixed dimensions make sense.
     pub fn info(self: *Pipeline, path: []const u8) ?Variant {
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const found = self.findSource(path) orelse return null;
-        const meta = self.probe(found.source) orelse return null;
-        return .{ .url = found.url, .width = meta.width, .height = meta.height };
-    }
-
-    /// A copy of the image no wider than `max_width`. Returns the original when
-    /// it is already narrow enough or cannot be resized (GIF, WebP, SVG), and
-    /// null when `path` is not an image of this site. Thread-safe.
-    pub fn resized(self: *Pipeline, path: []const u8, max_width: u32) !?Variant {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
         const found = self.findSource(path) orelse {
-            const a = self.arena.allocator();
-            try self.unknown.put(a, try a.dupe(u8, path), {});
+            self.mutex.unlock(self.io);
             return null;
         };
-        const meta = self.probe(found.source) orelse return .{ .url = found.url, .width = 0, .height = 0 };
-        const original = Variant{ .url = found.url, .width = meta.width, .height = meta.height };
+        const url = found.url;
+        self.mutex.unlock(self.io);
+        const meta = self.probeUnlocked(url) orelse return null;
+        return .{ .url = url, .width = meta.width, .height = meta.height };
+    }
+
+    pub fn resized(self: *Pipeline, path: []const u8, max_width: u32) !?Variant {
+        return self.resizedImpl(path, max_width, true);
+    }
+
+    /// Like `resized`, but without logging missing paths as template errors.
+    pub fn resizedQuiet(self: *Pipeline, path: []const u8, max_width: u32) !?Variant {
+        return self.resizedImpl(path, max_width, false);
+    }
+
+    fn resizedImpl(self: *Pipeline, path: []const u8, max_width: u32, record_unknown: bool) !?Variant {
+        self.mutex.lockUncancelable(self.io);
+        const found = self.findSource(path) orelse {
+            if (record_unknown and !self.unknown.contains(path)) {
+                const a = self.arena.allocator();
+                try self.unknown.put(a, try a.dupe(u8, path), {});
+            }
+            self.mutex.unlock(self.io);
+            return null;
+        };
+        const url = found.url;
+        const source_copy = found.source.*;
+        self.mutex.unlock(self.io);
+
+        const meta = self.probeUnlocked(url) orelse return .{ .url = url, .width = 0, .height = 0 };
+        const original = Variant{ .url = url, .width = meta.width, .height = meta.height };
         if (max_width == 0 or meta.width <= max_width) return original;
         if (meta.format != .png and meta.format != .jpeg) return original;
         image.checkDims(meta.width, meta.height) catch return original;
 
+        const ext = std.fs.path.extension(source_copy.dest_path);
+        const stem = source_copy.dest_path[0 .. source_copy.dest_path.len - ext.len];
+        var dest_buf: [1024]u8 = undefined;
+        const dest_probe = std.fmt.bufPrint(&dest_buf, "{s}.{d}w{s}", .{ stem, max_width, ext }) catch null;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
         const a = self.arena.allocator();
-        const source = found.source;
-        const ext = std.fs.path.extension(source.dest_path);
-        const dest = try std.fmt.allocPrint(a, "{s}.{d}w{s}", .{ source.dest_path[0 .. source.dest_path.len - ext.len], max_width, ext });
-        const gop = try self.jobs.getOrPut(a, dest);
+        const dest_key = dest_probe orelse try std.fmt.allocPrint(a, "{s}.{d}w{s}", .{ stem, max_width, ext });
+        const gop = try self.jobs.getOrPut(a, dest_key);
         if (!gop.found_existing) {
+            const owned_dest = if (dest_probe != null) try a.dupe(u8, dest_key) else dest_key;
+            gop.key_ptr.* = owned_dest;
             var hasher = std.hash.Wyhash.init(pipeline_version);
-            hasher.update(std.mem.asBytes(&source.hash));
+            hasher.update(std.mem.asBytes(&source_copy.hash));
             hasher.update(std.mem.asBytes(&max_width));
             hasher.update(&.{self.quality});
             gop.value_ptr.* = .{
-                .root = source.root,
-                .rel = source.rel,
-                .dest_path = dest,
+                .root = source_copy.root,
+                .rel = source_copy.rel,
+                .dest_path = owned_dest,
+                .url = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.base_path, owned_dest }),
                 .width = max_width,
                 .quality = self.quality,
                 .hash = hasher.final(),
             };
         }
-        // Same rounding as `image.resizeToWidth`.
         const height: u32 = @intCast(@max(1, (@as(u64, meta.height) * max_width + meta.width / 2) / meta.width));
-        return .{ .url = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.base_path, dest }), .width = max_width, .height = height };
+        return .{ .url = gop.value_ptr.url, .width = max_width, .height = height };
     }
 
-    /// Produce every registered variant. Decoding a large photo needs tens of
-    /// megabytes, so fewer workers run at once than for text rendering.
     pub fn run(self: *Pipeline, workers: *pool_mod.Pool, out_dir: std.Io.Dir, manifest: *const incremental.Manifest, force: bool) void {
         const ctx = RunCtx{ .io = self.io, .out_dir = out_dir, .manifest = manifest, .jobs = self.jobs.values(), .force = force };
         workers.runLimited(self.io, ctx.jobs.len, 8, &ctx, RunCtx.task);
@@ -188,6 +226,7 @@ const RunCtx = struct {
 
     fn task(self: *const RunCtx, index: usize, _: *pool_mod.Worker) void {
         const job = &self.jobs[index];
+        if (job.status != .pending) return;
         if (!self.force and self.manifest.isCurrent(self.io, self.out_dir, job.dest_path, job.hash)) {
             job.status = .unchanged;
             return;
@@ -199,7 +238,6 @@ const RunCtx = struct {
     }
 
     fn produce(self: *const RunCtx, job: *Job) !void {
-        // A private arena per image: the memory goes back as soon as the file is written.
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -210,8 +248,7 @@ const RunCtx = struct {
 
         const resized = image.resizeToWidth(a, bytes, job.width, job.quality) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            // A valid image this decoder does not handle (CMYK, ...), or a damaged
-            // file: publish the original under the variant's name so links keep working.
+            // Publish the original on unsupported/corrupt images so links keep working.
             error.InvalidImage, error.Unsupported, error.ImageTooLarge => null,
         };
         if (resized) |out| {

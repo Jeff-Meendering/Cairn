@@ -1,11 +1,6 @@
 const std = @import("std");
 
-/// Turn arbitrary text into a URL-safe slug.
-///
-/// ASCII letters are lowercased, runs of separators collapse to a single `-`,
-/// and other ASCII punctuation is dropped. Non-ASCII UTF-8 sequences are kept
-/// verbatim so titles such as "Über uns" or "日本語" produce meaningful,
-/// distinct slugs instead of collapsing to nothing.
+/// Convert text into a URL-safe slug (lowercases ASCII, collapses separators to '-', keeps valid non-ASCII UTF-8).
 pub fn slugify(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -15,7 +10,6 @@ pub fn slugify(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     while (i < text.len) {
         const raw = text[i];
         if (raw >= 0x80) {
-            // Copy one well-formed UTF-8 sequence; skip stray/invalid bytes.
             const len = std.unicode.utf8ByteSequenceLength(raw) catch {
                 i += 1;
                 continue;
@@ -24,8 +18,19 @@ pub fn slugify(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
                 i += 1;
                 continue;
             }
-            out.appendSliceAssumeCapacity(text[i .. i + len]);
-            last_dash = false;
+            const cp = std.unicode.utf8Decode(text[i .. i + len]) catch {
+                i += 1;
+                continue;
+            };
+            if (cp == 0x00A0 or cp == 0x3000) {
+                if (!last_dash) {
+                    out.appendAssumeCapacity('-');
+                    last_dash = true;
+                }
+            } else {
+                out.appendSliceAssumeCapacity(text[i .. i + len]);
+                last_dash = false;
+            }
             i += len;
             continue;
         }
@@ -46,11 +51,10 @@ pub fn slugify(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Slugify every segment of a `/`-separated relative path ("My Docs/API v2" -> "my-docs/api-v2").
 pub fn urlizePath(allocator: std.mem.Allocator, rel_path: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    var it = std.mem.splitScalar(u8, rel_path, '/');
+    var it = std.mem.splitAny(u8, rel_path, "/\\");
     while (it.next()) |segment| {
         if (segment.len == 0) continue;
         const s = try slugify(allocator, segment);

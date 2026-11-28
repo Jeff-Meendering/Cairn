@@ -1,17 +1,9 @@
-//! Image probing, decoding, resizing and re-encoding for PNG and JPEG in pure
-//! Zig. Everything returned is owned by the allocator that was passed in; all
-//! internal scratch memory is released before returning.
-//!
-//! Errors: `InvalidImage` (corrupt or truncated data), `Unsupported` (a valid
-//! file using a feature this module does not implement, e.g. CMYK JPEG),
-//! `ImageTooLarge` (over `max_side` per side or `max_pixels` in total) and
-//! `OutOfMemory`. The first three mean "leave this image alone and copy the
-//! original bytes"; they are never a reason to fail a build.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const png = @import("png.zig");
 pub const jpeg = @import("jpeg.zig");
+pub const webp = @import("webp.zig");
 const resampler = @import("resize.zig");
 
 pub const max_side = 16384;
@@ -23,7 +15,7 @@ pub const Format = enum { png, jpeg, gif, webp, svg };
 
 pub const Info = struct { format: Format, width: u32, height: u32 };
 
-/// 8-bit pixels in row-major order: gray (1), RGB (3) or straight-alpha RGBA (4).
+/// 8-bit row-major pixels: gray (1), RGB (3), or straight-alpha RGBA (4).
 pub const Image = struct {
     width: u32,
     height: u32,
@@ -37,14 +29,12 @@ pub const Image = struct {
 
 pub const Resized = struct { bytes: []u8, width: u32, height: u32, format: Format };
 
-/// Rejects empty and oversized dimensions before anything is allocated.
 pub fn checkDims(width: u64, height: u64) Error!void {
     if (width == 0 or height == 0) return error.InvalidImage;
     if (width > max_side or height > max_side or width * height > max_pixels) return error.ImageTooLarge;
 }
 
-/// Header-only sniffing without allocation. JPEG dimensions are reported as
-/// displayed, i.e. swapped when the EXIF orientation is 5-8. Null if unknown.
+/// Header-only probe; JPEG dimensions reflect EXIF orientation.
 pub fn probe(bytes: []const u8) ?Info {
     const info: Info = if (png.probe(bytes)) |d|
         .{ .format = .png, .width = d[0], .height = d[1] }
@@ -65,32 +55,35 @@ fn le16(b: []const u8, at: usize) u32 {
     return @as(u32, b[at]) | (@as(u32, b[at + 1]) << 8);
 }
 
+fn le32(b: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, b[at..][0..4], .little);
+}
+
 fn probeGif(b: []const u8) ?[2]u32 {
     if (b.len < 10 or !(std.mem.startsWith(u8, b, "GIF87a") or std.mem.startsWith(u8, b, "GIF89a"))) return null;
     return .{ le16(b, 6), le16(b, 8) };
 }
 
 fn probeWebp(b: []const u8) ?[2]u32 {
-    if (b.len < 30 or !std.mem.eql(u8, b[0..4], "RIFF") or !std.mem.eql(u8, b[8..12], "WEBP")) return null;
+    if (b.len < 20 or !std.mem.eql(u8, b[0..4], "RIFF") or !std.mem.eql(u8, b[8..12], "WEBP")) return null;
     const kind = b[12..16];
     if (std.mem.eql(u8, kind, "VP8 ")) {
+        if (b.len < 30 or (b[20] & 1) != 0) return null;
         if (b[23] != 0x9d or b[24] != 0x01 or b[25] != 0x2a) return null;
         return .{ le16(b, 26) & 0x3fff, le16(b, 28) & 0x3fff };
     }
     if (std.mem.eql(u8, kind, "VP8L")) {
-        if (b[20] != 0x2f) return null;
+        if (b.len < 25 or b[20] != 0x2f) return null;
         const v = le16(b, 21) | (le16(b, 23) << 16);
         return .{ (v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1 };
     }
     if (std.mem.eql(u8, kind, "VP8X")) {
+        if (b.len < 30 or le32(b, 16) != 10) return null;
         return .{ (le16(b, 24) | (@as(u32, b[26]) << 16)) + 1, (le16(b, 27) | (@as(u32, b[29]) << 16)) + 1 };
     }
     return null;
 }
 
-/// Finds the root `<svg>` element (after an optional BOM, XML declaration,
-/// comments and DOCTYPE) and reads `width`/`height` in px or unitless, falling
-/// back to the `viewBox` size for whichever of the two is missing.
 fn probeSvg(bytes: []const u8) ?[2]u32 {
     const t = bytes[0..@min(bytes.len, 64 * 1024)];
     var i: usize = if (std.mem.startsWith(u8, t, "\xEF\xBB\xBF")) 3 else 0;
@@ -98,13 +91,13 @@ fn probeSvg(bytes: []const u8) ?[2]u32 {
         i = skipSpace(t, i);
         const rest = t[i..];
         if (std.mem.startsWith(u8, rest, "<?")) {
-            i = (std.mem.indexOfPos(u8, t, i, "?>") orelse return null) + 2;
+            i = (std.mem.indexOfPos(u8, t, i + 2, "?>") orelse return null) + 2;
         } else if (std.mem.startsWith(u8, rest, "<!--")) {
-            i = (std.mem.indexOfPos(u8, t, i, "-->") orelse return null) + 3;
+            i = (std.mem.indexOfPos(u8, t, i + 4, "-->") orelse return null) + 3;
         } else if (std.mem.startsWith(u8, rest, "<!")) {
-            const close = std.mem.indexOfScalarPos(u8, t, i, '>') orelse return null;
-            const subset = std.mem.indexOfScalarPos(u8, t, i, '[') orelse close;
-            i = if (subset < close) (std.mem.indexOfPos(u8, t, subset, "]>") orelse return null) + 2 else close + 1;
+            const close = std.mem.indexOfScalarPos(u8, t, i + 2, '>') orelse return null;
+            const subset = std.mem.indexOfScalarPos(u8, t, i + 2, '[') orelse close;
+            i = if (subset < close) (std.mem.indexOfPos(u8, t, subset + 1, "]>") orelse return null) + 2 else close + 1;
         } else break;
     }
     if (!std.mem.startsWith(u8, t[i..], "<svg")) return null;
@@ -114,9 +107,18 @@ fn probeSvg(bytes: []const u8) ?[2]u32 {
     var width: ?f64 = null;
     var height: ?f64 = null;
     var view: ?[2]f64 = null;
+    var closed = false;
     while (true) {
         i = skipSpace(t, i);
-        if (i >= t.len or t[i] == '>' or t[i] == '/') break;
+        if (i >= t.len) break;
+        if (t[i] == '>') {
+            closed = true;
+            break;
+        }
+        if (t[i] == '/') {
+            closed = i + 1 < t.len and t[i + 1] == '>';
+            break;
+        }
         const name_start = i;
         while (i < t.len and !isSpace(t[i]) and t[i] != '=' and t[i] != '>' and t[i] != '/') i += 1;
         const name = t[name_start..i];
@@ -135,13 +137,27 @@ fn probeSvg(bytes: []const u8) ?[2]u32 {
             var it = std.mem.tokenizeAny(u8, value, " ,\t\r\n");
             var nums: [4]f64 = undefined;
             var n: usize = 0;
-            while (it.next()) |tok| : (n += 1) {
-                if (n == 4) break;
-                nums[n] = std.fmt.parseFloat(f64, tok) catch break;
+            var valid = true;
+            while (it.next()) |tok| {
+                if (n == 4) {
+                    valid = false;
+                    break;
+                }
+                const parsed = std.fmt.parseFloat(f64, tok) catch {
+                    valid = false;
+                    break;
+                };
+                if (!std.math.isFinite(parsed)) {
+                    valid = false;
+                    break;
+                }
+                nums[n] = parsed;
+                n += 1;
             }
-            if (n == 4 and it.next() == null and nums[2] > 0 and nums[3] > 0) view = .{ nums[2], nums[3] };
+            if (valid and n == 4 and nums[2] > 0 and nums[3] > 0) view = .{ nums[2], nums[3] };
         }
     }
+    if (!closed) return null;
     if (view) |v| {
         if (width == null and height == null) {
             width = v[0];
@@ -169,16 +185,14 @@ fn svgLength(value: []const u8) ?f64 {
     var v = std.mem.trim(u8, value, " \t\r\n");
     if (std.ascii.endsWithIgnoreCase(v, "px")) v = v[0 .. v.len - 2];
     const n = std.fmt.parseFloat(f64, v) catch return null;
-    return if (n > 0) n else null;
+    return if (std.math.isFinite(n) and n > 0) n else null;
 }
 
 fn svgPixels(v: f64) ?u32 {
-    if (!(v > 0) or v > 1e9) return null;
+    if (!std.math.isFinite(v) or !(v > 0) or v > 1e9) return null;
     return @max(1, @as(u32, @intFromFloat(@round(v))));
 }
 
-/// Decodes a PNG or JPEG to 8-bit pixels. JPEG EXIF orientation is applied,
-/// so the result is always upright.
 pub fn decode(allocator: Allocator, bytes: []const u8) Error!Image {
     if (png.isPng(bytes)) return png.decode(allocator, bytes);
     if (bytes.len >= 2 and bytes[0] == 0xFF and bytes[1] == 0xD8) {
@@ -188,48 +202,49 @@ pub fn decode(allocator: Allocator, bytes: []const u8) Error!Image {
     return error.Unsupported;
 }
 
-/// Lanczos3 resample to exactly `new_width` x `new_height` (either direction).
 pub fn resize(allocator: Allocator, src: Image, new_width: u32, new_height: u32) Error!Image {
     return resampler.resize(allocator, src, new_width, new_height);
 }
 
-/// Baseline JPEG, 4:2:0 for colour, standard Huffman tables. RGBA is
-/// flattened onto white. `quality` is clamped to 1-100.
 pub fn encodeJpeg(allocator: Allocator, img: Image, quality: u8) Error![]u8 {
     return jpeg.encode(allocator, img, quality, null);
 }
 
-/// 8-bit gray / RGB / RGBA PNG with per-row adaptive filtering.
 pub fn encodePng(allocator: Allocator, img: Image) Error![]u8 {
     return png.encode(allocator, img, null);
 }
 
-/// Decode -> scale down so the displayed width is `max_width` (keeping the
-/// aspect ratio, never upscaling) -> re-encode in the source format. Returns
-/// null when the source is already narrow enough or is not a PNG/JPEG.
-/// The output is upright (EXIF orientation baked in) and keeps the source's
-/// colour profile (JPEG ICC; PNG iCCP/sRGB/gAMA/cHRM); other metadata is dropped.
+pub fn encodeWebp(allocator: Allocator, img: Image, quality: u8) Error![]u8 {
+    return webp.encode(allocator, img, quality);
+}
+
+pub const OutputFormat = enum { same, webp };
+
 pub fn resizeToWidth(allocator: Allocator, bytes: []const u8, max_width: u32, quality: u8) Error!?Resized {
+    return convert(allocator, bytes, max_width, quality, .same);
+}
+
+pub fn convert(allocator: Allocator, bytes: []const u8, max_width: u32, quality: u8, format: OutputFormat) Error!?Resized {
     const info = probe(bytes) orelse return null;
     if (info.format != .png and info.format != .jpeg) return null;
-    if (max_width == 0 or info.width <= max_width) return null;
+    const shrink = max_width != 0 and info.width > max_width;
+    if (!shrink and format == .same) return null;
     try checkDims(info.width, info.height);
-    const new_height: u32 = @intCast(@max(1, (@as(u64, info.height) * max_width + info.width / 2) / info.width));
+    const new_width = if (shrink) max_width else info.width;
+    const new_height: u32 = if (shrink) @intCast(@max(1, (@as(u64, info.height) * max_width + info.width / 2) / info.width)) else info.height;
+    if (format == .webp and (new_width > webp.max_side or new_height > webp.max_side)) return error.ImageTooLarge;
 
     var orientation: u8 = 1;
     var img: Image = undefined;
     if (info.format == .png) {
         img = try png.decode(allocator, bytes);
     } else {
-        // Let the decoder shed whole octaves in the DCT domain; what is left
-        // for the resampler is a reduction of less than 2x.
-        const d = try jpeg.decode(allocator, bytes, @intCast(@min(8, info.width / max_width)));
+        const d = try jpeg.decode(allocator, bytes, @intCast(@min(8, info.width / new_width)));
         img = d.image;
         orientation = d.orientation;
     }
-    // The resize happens in the stored frame, before the image is turned upright.
-    const tw = if (orientation >= 5) new_height else max_width;
-    const th = if (orientation >= 5) max_width else new_height;
+    const tw = if (orientation >= 5) new_height else new_width;
+    const th = if (orientation >= 5) new_width else new_height;
     if (img.width != tw or img.height != th) {
         const scaled = resampler.resize(allocator, img, tw, th);
         img.deinit(allocator);
@@ -238,15 +253,16 @@ pub fn resizeToWidth(allocator: Allocator, bytes: []const u8, max_width: u32, qu
     img = try orient(allocator, img, orientation);
     defer img.deinit(allocator);
 
-    const out = if (info.format == .png)
+    const out = if (format == .webp)
+        try webp.encode(allocator, img, quality)
+    else if (info.format == .png)
         try png.encode(allocator, dropOpaqueAlpha(img), bytes)
     else
         try jpeg.encode(allocator, img, quality, bytes);
-    return .{ .bytes = out, .width = max_width, .height = new_height, .format = info.format };
+    return .{ .bytes = out, .width = new_width, .height = new_height, .format = if (format == .webp) .webp else info.format };
 }
 
-/// A view of `img` without its alpha channel when every pixel is opaque
-/// (compacted in place; the caller still frees the original slice).
+/// Compacts RGBA to RGB in place when all alpha bytes are 255.
 fn dropOpaqueAlpha(img: Image) Image {
     if (img.channels != 4) return img;
     const n = img.pixels.len / 4;
@@ -259,20 +275,18 @@ fn dropOpaqueAlpha(img: Image) Image {
     return .{ .width = img.width, .height = img.height, .channels = 3, .pixels = img.pixels[0 .. n * 3] };
 }
 
-/// Applies an EXIF orientation (1-8), consuming `img`.
-pub fn orient(allocator: Allocator, img: Image, orientation: u8) Error!Image {
+fn orient(allocator: Allocator, img: Image, orientation: u8) Error!Image {
     if (orientation < 2 or orientation > 8) return img;
     defer img.deinit(allocator);
     const w: usize = img.width;
     const h: usize = img.height;
     const c: usize = img.channels;
+    if (w == 0 or h == 0 or c == 0 or img.pixels.len < w * h * c) return error.InvalidImage;
     const transposed = orientation >= 5;
     const dw = if (transposed) h else w;
     const dh = if (transposed) w else h;
     const out = try allocator.alloc(u8, dw * dh * c);
     for (0..dh) |y| {
-        // Source position of the first pixel of this output row, and the
-        // source step for each pixel to its right.
         const sx: usize, const sy: usize, const step: isize = switch (orientation) {
             2 => .{ w - 1, y, -1 },
             3 => .{ w - 1, h - 1 - y, -1 },

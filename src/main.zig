@@ -36,13 +36,14 @@ const usage =
     \\
 ;
 
-/// Reported to the user already; only the exit code remains to be set.
-const Fatal = error{ InvalidArguments, BuildFailed };
+const Fatal = error{ InvalidArguments, BuildFailed, ShowHelp, ShowVersion };
 
 pub fn main(init: std.process.Init) void {
     run(init) catch |err| switch (err) {
         error.InvalidArguments => std.process.exit(2),
         error.BuildFailed => std.process.exit(1),
+        error.ShowHelp => printStdout(init.io, usage, .{}) catch {},
+        error.ShowVersion => printStdout(init.io, "cairn {s}\n", .{cairn.version}) catch {},
         else => {
             std.debug.print("error: {s}\n", .{describeError(err)});
             std.process.exit(1);
@@ -67,22 +68,15 @@ fn run(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     const rest: []const []const u8 = if (args.len > 1) @ptrCast(args[1..]) else &.{};
 
-    // Help and version work anywhere on the command line.
-    for (rest) |arg| {
-        if (eql(arg, "--help") or eql(arg, "-h")) return printStdout(io, usage, .{});
-        if (eql(arg, "--version") or eql(arg, "-v")) return printStdout(io, "cairn {s}\n", .{cairn.version});
-    }
-
     if (rest.len == 0) return commandBuild(allocator, io, rest);
     const command = rest[0];
+    if (eql(command, "help") or eql(command, "--help") or eql(command, "-h")) return error.ShowHelp;
+    if (eql(command, "version") or eql(command, "--version") or eql(command, "-v")) return error.ShowVersion;
     if (eql(command, "build")) return commandBuild(allocator, io, rest[1..]);
     if (eql(command, "serve") or eql(command, "dev")) return commandServe(allocator, io, rest[1..]);
     if (eql(command, "new")) return commandNew(allocator, io, rest[1..]);
     if (eql(command, "clean")) return commandClean(allocator, io, rest[1..]);
     if (eql(command, "import")) return commandImport(allocator, io, rest[1..]);
-    if (eql(command, "version")) return printStdout(io, "cairn {s}\n", .{cairn.version});
-    if (eql(command, "help")) return printStdout(io, usage, .{});
-    // `cairn <dir>` and `cairn --minify` are shorthand for `cairn build ...`.
     return commandBuild(allocator, io, rest);
 }
 
@@ -98,8 +92,24 @@ fn printStdout(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) Fatal {
-    std.debug.print("error: " ++ fmt ++ "\n", args);
+    if (!@import("builtin").is_test) std.debug.print("error: " ++ fmt ++ "\n", args);
     return error.InvalidArguments;
+}
+
+fn trimDir(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    return if (trimmed.len > 0) trimmed else path;
+}
+
+fn takeFlagValue(args: []const []const u8, idx: *usize, inline_value: ?[]const u8, name: []const u8) Fatal![]const u8 {
+    if (inline_value) |v| return v;
+    if (idx.* + 1 >= args.len) return fail("{s} needs a value", .{name});
+    idx.* += 1;
+    return args[idx.*];
+}
+
+fn rejectInlineValue(inline_value: ?[]const u8, name: []const u8) Fatal!void {
+    if (inline_value != null) return fail("{s} does not take a value", .{name});
 }
 
 const Flags = struct {
@@ -123,7 +133,6 @@ fn parseFlags(args: []const []const u8, comptime serve: bool) Fatal!Flags {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         var arg = args[i];
-        // Accept `--out=dir` as well as `--out dir`.
         var inline_value: ?[]const u8 = null;
         if (std.mem.startsWith(u8, arg, "--")) {
             if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
@@ -131,38 +140,42 @@ fn parseFlags(args: []const []const u8, comptime serve: bool) Fatal!Flags {
                 arg = arg[0..eq];
             }
         }
-        const Value = struct {
-            fn take(a: []const []const u8, idx: *usize, inl: ?[]const u8, name: []const u8) Fatal![]const u8 {
-                if (inl) |v| return v;
-                if (idx.* + 1 >= a.len) return fail("{s} needs a value", .{name});
-                idx.* += 1;
-                return a[idx.*];
-            }
-        };
 
-        if (eql(arg, "-o") or eql(arg, "--out")) {
-            flags.out = try Value.take(args, &i, inline_value, arg);
+        if (eql(arg, "-h") or eql(arg, "--help")) {
+            try rejectInlineValue(inline_value, arg);
+            return error.ShowHelp;
+        } else if (eql(arg, "-v") or eql(arg, "--version")) {
+            try rejectInlineValue(inline_value, arg);
+            return error.ShowVersion;
+        } else if (eql(arg, "-o") or eql(arg, "--out")) {
+            flags.out = try takeFlagValue(args, &i, inline_value, arg);
         } else if (eql(arg, "-D") or eql(arg, "--build-drafts")) {
+            try rejectInlineValue(inline_value, arg);
             flags.build_drafts = true;
         } else if (eql(arg, "-F") or eql(arg, "--build-future")) {
+            try rejectInlineValue(inline_value, arg);
             flags.build_future = true;
         } else if (serve and (eql(arg, "-p") or eql(arg, "--port"))) {
-            const raw = try Value.take(args, &i, inline_value, arg);
+            const raw = try takeFlagValue(args, &i, inline_value, arg);
             flags.port = std.fmt.parseInt(u16, raw, 10) catch return fail("'{s}' is not a valid port", .{raw});
         } else if (serve and eql(arg, "--host")) {
-            flags.host = try Value.take(args, &i, inline_value, arg);
+            flags.host = try takeFlagValue(args, &i, inline_value, arg);
         } else if (!serve and eql(arg, "--base-url")) {
-            flags.base_url = try Value.take(args, &i, inline_value, arg);
+            flags.base_url = try takeFlagValue(args, &i, inline_value, arg);
         } else if (!serve and eql(arg, "--minify")) {
+            try rejectInlineValue(inline_value, arg);
             flags.minify = true;
         } else if (!serve and eql(arg, "--force")) {
+            try rejectInlineValue(inline_value, arg);
             flags.force = true;
         } else if (!serve and eql(arg, "--timings")) {
+            try rejectInlineValue(inline_value, arg);
             flags.timings = true;
         } else if (!serve and (eql(arg, "-q") or eql(arg, "--quiet"))) {
+            try rejectInlineValue(inline_value, arg);
             flags.quiet = true;
         } else if (!serve and (eql(arg, "-j") or eql(arg, "--jobs"))) {
-            const raw = try Value.take(args, &i, inline_value, arg);
+            const raw = try takeFlagValue(args, &i, inline_value, arg);
             flags.jobs = std.fmt.parseInt(usize, raw, 10) catch return fail("'{s}' is not a valid thread count", .{raw});
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return fail("unknown option '{s}' (see cairn --help)", .{args[i]});
@@ -175,8 +188,6 @@ fn parseFlags(args: []const []const u8, comptime serve: bool) Fatal!Flags {
     return flags;
 }
 
-/// Refuse to "build" a directory that is not a site. Without this, a typo such
-/// as `cairn biuld` would quietly generate a default site in a new directory.
 fn requireSite(io: std.Io, site_root: []const u8) Fatal!void {
     var dir = cairn.fsutil.openDirPath(io, site_root, .{}) catch {
         return fail("'{s}' is not a directory (and not a cairn command; see cairn --help)", .{site_root});
@@ -194,23 +205,31 @@ fn loadConfig(allocator: std.mem.Allocator, io: std.Io, site_root: []const u8, d
     };
 }
 
+fn checkHelpArg(args: []const []const u8) Fatal!void {
+    for (args) |arg| {
+        if (eql(arg, "-h") or eql(arg, "--help")) return error.ShowHelp;
+    }
+}
+
 fn commandNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    try checkHelpArg(args);
     if (args.len == 0) return fail("usage: cairn new site <dir>  |  cairn new <section/slug.md>  |  cairn new layouts", .{});
 
     if (eql(args[0], "layouts") or eql(args[0], "theme")) {
+        if (args.len != 1) return fail("usage: cairn new layouts", .{});
         try requireSite(io, ".");
         const result = try cairn.scaffold.ejectTheme(io, ".");
         return printStdout(io, "Copied the built-in theme: {d} file(s) written, {d} existing file(s) left untouched.\nEdit layouts/ and static/css/style.css to change the look.\n", .{ result.written, result.kept });
     }
 
     if (eql(args[0], "site")) {
-        if (args.len < 2) return fail("usage: cairn new site <dir>", .{});
-        const target = args[1];
+        if (args.len != 2) return fail("usage: cairn new site <dir>", .{});
+        const target = trimDir(args[1]);
         cairn.scaffold.newSite(allocator, io, target) catch |err| switch (err) {
-            error.PathAlreadyExists => return fail("'{s}' already contains a cairn.toml; refusing to overwrite it", .{target}),
+            error.PathAlreadyExists => return fail("'{s}' already contains a Cairn site; refusing to overwrite it", .{target}),
             else => |e| return e,
         };
-        try printStdout(io,
+        return printStdout(io,
             \\Created new Cairn site in {s}/
             \\
             \\Next steps:
@@ -220,7 +239,10 @@ fn commandNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
             \\  cairn new layouts   # Copy the built-in theme to customise the look
             \\
         , .{ target, target });
-        return;
+    }
+
+    if (args.len != 1 or std.mem.startsWith(u8, args[0], "-")) {
+        return fail("usage: cairn new site <dir>  |  cairn new <section/slug.md>  |  cairn new layouts", .{});
     }
 
     try requireSite(io, ".");
@@ -233,34 +255,35 @@ fn commandNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 }
 
 fn commandImport(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    try checkHelpArg(args);
     if (args.len < 2 or args.len > 3 or !eql(args[0], "hugo")) {
         return fail("usage: cairn import hugo <hugo-site-dir> [new-site-dir]", .{});
     }
-    const source = std.mem.trimEnd(u8, args[1], "/\\");
-    const dest = if (args.len == 3) args[2] else try std.fmt.allocPrint(allocator, "{s}-cairn", .{std.fs.path.basename(source)});
+    const source = trimDir(args[1]);
+    const base = std.fs.path.basename(source);
+    const default_name = if (base.len > 0 and !eql(base, ".") and !eql(base, "..")) base else "site";
+    const dest = if (args.len == 3) trimDir(args[2]) else try std.fmt.allocPrint(allocator, "{s}-cairn", .{default_name});
 
     const report = cairn.import_hugo.importSite(allocator, io, source, dest) catch |err| switch (err) {
         error.SourceNotFound => return fail("'{s}' is not a directory", .{source}),
         error.NotAHugoSite => return fail("'{s}' has no Hugo configuration (hugo.toml, config.toml, ...)", .{source}),
         error.InvalidHugoConfig => return fail("the Hugo configuration in '{s}' could not be parsed", .{source}),
-        error.PathAlreadyExists => return fail("'{s}' already contains a cairn.toml; choose another destination", .{dest}),
+        error.PathAlreadyExists => return fail("'{s}' already contains a site or overlaps the source; choose another destination", .{dest}),
         else => |e| return e,
     };
 
-    var buffer: [4096]u8 = undefined;
-    var writer = std.Io.File.stdout().writer(io, &buffer);
-    const w = &writer.interface;
-    try w.print("\nImported {s}/{s} into {s}/\n", .{ source, report.config_file, dest });
-    try w.print("  Pages          | {d}\n", .{report.pages});
-    try w.print("  Other files    | {d}\n", .{report.other_files});
-    if (report.rewritten_refs > 0) try w.print("  ref/relref     | {d} rewritten as relative links\n", .{report.rewritten_refs});
-    if (report.rewritten_highlights > 0) try w.print("  highlight      | {d} rewritten as fenced code\n", .{report.rewritten_highlights});
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(allocator, "\nImported {s}/{s} into {s}/\n", .{ source, report.config_file, dest });
+    try out.print(allocator, "  Pages          | {d}\n", .{report.pages});
+    try out.print(allocator, "  Other files    | {d}\n", .{report.other_files});
+    if (report.rewritten_refs > 0) try out.print(allocator, "  ref/relref     | {d} rewritten as relative links\n", .{report.rewritten_refs});
+    if (report.rewritten_highlights > 0) try out.print(allocator, "  highlight      | {d} rewritten as fenced code\n", .{report.rewritten_highlights});
     if (report.notes.len > 0) {
-        try w.print("\nNeeds your attention:\n", .{});
-        for (report.notes) |note| try w.print("  - {s}\n", .{note});
+        try out.appendSlice(allocator, "\nNeeds your attention:\n");
+        for (report.notes) |note| try out.print(allocator, "  - {s}\n", .{note});
     }
-    try w.print("\nNext:\n  cd {s}\n  cairn serve\n\n", .{dest});
-    try w.flush();
+    try out.print(allocator, "\nNext:\n  cd {s}\n  cairn serve\n\n", .{dest});
+    try printStdout(io, "{s}", .{out.items});
 }
 
 fn commandBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -272,7 +295,7 @@ fn commandBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     var cfg = try loadConfig(allocator, io, flags.site_root, &diagnostics);
     if (flags.base_url) |bu| cfg.setBaseUrl(bu);
 
-    const out_dir = try resolveOutputPath(allocator, flags.site_root, flags.out orelse cfg.output_dir);
+    const out_dir = flags.out orelse try resolveOutputPath(allocator, flags.site_root, cfg.output_dir);
     const summary = cairn.buildSite(allocator, io, .{
         .site_root = flags.site_root,
         .out_dir = out_dir,
@@ -296,29 +319,27 @@ fn commandBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     const elapsed_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds - start_ts.nanoseconds;
     const elapsed_ms: u64 = @intCast(@max(0, @divFloor(elapsed_ns, 1_000_000)));
 
-    var buffer: [4096]u8 = undefined;
-    var writer = std.Io.File.stdout().writer(io, &buffer);
-    const w = &writer.interface;
-    try w.print("\n  {s}\n", .{cfg.title});
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(allocator, "\n  {s}\n", .{cfg.title});
     if (summary.up_to_date) {
-        try w.print("  Up to date | {d} files unchanged\n", .{summary.unchanged});
+        try out.print(allocator, "  Up to date | {d} files unchanged\n", .{summary.unchanged});
     } else {
-        try w.print("  Pages      | {d}\n", .{summary.pages});
-        try w.print("  Static     | {d}\n", .{summary.static_files});
-        if (summary.aliases > 0) try w.print("  Aliases    | {d}\n", .{summary.aliases});
-        if (summary.images > 0) try w.print("  Images     | {d} resized copies\n", .{summary.images});
-        try w.print("  Written    | {d}\n", .{summary.written});
-        if (summary.unchanged > 0) try w.print("  Unchanged  | {d}\n", .{summary.unchanged});
-        if (summary.removed > 0) try w.print("  Removed    | {d}\n", .{summary.removed});
+        try out.print(allocator, "  Pages      | {d}\n", .{summary.pages});
+        try out.print(allocator, "  Static     | {d}\n", .{summary.static_files});
+        if (summary.aliases > 0) try out.print(allocator, "  Aliases    | {d}\n", .{summary.aliases});
+        if (summary.images > 0) try out.print(allocator, "  Images     | {d} resized copies\n", .{summary.images});
+        try out.print(allocator, "  Written    | {d}\n", .{summary.written});
+        if (summary.unchanged > 0) try out.print(allocator, "  Unchanged  | {d}\n", .{summary.unchanged});
+        if (summary.removed > 0) try out.print(allocator, "  Removed    | {d}\n", .{summary.removed});
     }
-    if (summary.warnings > 0) try w.print("  Warnings   | {d}\n", .{summary.warnings});
+    if (summary.warnings > 0) try out.print(allocator, "  Warnings   | {d}\n", .{summary.warnings});
     if (elapsed_ms < 1000) {
-        try w.print("  Total time | {d}ms\n", .{elapsed_ms});
+        try out.print(allocator, "  Total time | {d}ms\n", .{elapsed_ms});
     } else {
-        try w.print("  Total time | {d}.{d:0>2}s\n", .{ elapsed_ms / 1000, (elapsed_ms % 1000) / 10 });
+        try out.print(allocator, "  Total time | {d}.{d:0>2}s\n", .{ elapsed_ms / 1000, (elapsed_ms % 1000) / 10 });
     }
-    try w.print("  Output     | {s}/\n\n", .{out_dir});
-    try w.flush();
+    try out.print(allocator, "  Output     | {s}/\n\n", .{trimDir(out_dir)});
+    try printStdout(io, "{s}", .{out.items});
 }
 
 fn commandServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -327,7 +348,7 @@ fn commandServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
 
     var diagnostics = cairn.Diagnostics.init(allocator);
     const cfg = try loadConfig(allocator, io, flags.site_root, &diagnostics);
-    const out_dir = try resolveOutputPath(allocator, flags.site_root, flags.out orelse ".cairn-dev");
+    const out_dir = flags.out orelse try resolveOutputPath(allocator, flags.site_root, ".cairn-dev");
     if (try cairn.fsutil.outputWouldClobberSource(allocator, io, flags.site_root, out_dir)) {
         return fail("the output directory must not be the site directory or one of its parents", .{});
     }
@@ -341,11 +362,12 @@ fn commandServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     }, cfg, &diagnostics);
 }
 
-/// `cairn clean [dir]`: remove the site's output directory and dev-server scratch
-/// directory. `dir` may also be an output directory itself.
 fn commandClean(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    if (args.len > 1) return fail("usage: cairn clean [dir]", .{});
-    const target: []const u8 = if (args.len == 1) args[0] else ".";
+    try checkHelpArg(args);
+    if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) {
+        return fail("usage: cairn clean [dir]", .{});
+    }
+    const target: []const u8 = if (args.len == 1) trimDir(args[0]) else ".";
 
     var dir = cairn.fsutil.openDirPath(io, target, .{}) catch {
         return fail("'{s}' is not a directory", .{target});
@@ -355,7 +377,6 @@ fn commandClean(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     dir.close(io);
 
     if (is_output and !is_site) {
-        // Never delete the directory we are standing in, or anything above it.
         if (try cairn.fsutil.outputWouldClobberSource(allocator, io, ".", target)) {
             return fail("refusing to delete '{s}': it contains the current directory", .{target});
         }
@@ -364,7 +385,6 @@ fn commandClean(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     }
     if (!is_site) return fail("'{s}' is neither a Cairn site nor a Cairn output directory; nothing was deleted", .{target});
 
-    // Config problems should not stop a cleanup; fall back to the default name.
     var scratch_diag = cairn.Diagnostics.init(allocator);
     const output_name = if (cairn.Config.load(allocator, io, target, &scratch_diag)) |cfg| cfg.output_dir else |_| "public";
 
@@ -376,11 +396,11 @@ fn commandClean(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
         const generated = cairn.fsutil.pathExists(out, io, cairn.fsutil.output_marker);
         out.close(io);
         if (!generated) {
-            std.debug.print("Skipping {s}/: it was not generated by Cairn\n", .{path});
+            std.debug.print("Skipping {s}/: it was not generated by Cairn\n", .{trimDir(path)});
             continue;
         }
         try std.Io.Dir.cwd().deleteTree(io, path);
-        try printStdout(io, "Removed {s}/\n", .{path});
+        try printStdout(io, "Removed {s}/\n", .{trimDir(path)});
         removed += 1;
     }
     if (removed == 0) try printStdout(io, "Nothing to clean.\n", .{});
@@ -388,7 +408,7 @@ fn commandClean(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
 
 fn resolveOutputPath(allocator: std.mem.Allocator, site_root: []const u8, out_dir: []const u8) ![]const u8 {
     if (std.fs.path.isAbsolute(out_dir)) return out_dir;
-    if (std.mem.eql(u8, site_root, ".") or site_root.len == 0) return out_dir;
+    if (eql(site_root, ".") or site_root.len == 0) return out_dir;
     return std.fs.path.join(allocator, &.{ site_root, out_dir });
 }
 
@@ -401,4 +421,7 @@ test "flag parsing" {
 
     const s = try parseFlags(&.{ "-p", "8080" }, true);
     try std.testing.expectEqual(@as(u16, 8080), s.port);
+
+    try std.testing.expectError(error.InvalidArguments, parseFlags(&.{"--minify=false"}, false));
+    try std.testing.expectError(error.ShowHelp, parseFlags(&.{"--help"}, false));
 }

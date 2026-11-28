@@ -1,8 +1,8 @@
-//! Content model: scans `content/`, `data/` and `static/`, parses front matter,
-//! and organises pages into sections and taxonomies.
 const std = @import("std");
 const sorting = @import("sorting.zig");
-const Config = @import("config.zig").Config;
+const config_mod = @import("config.zig");
+const Config = config_mod.Config;
+const Language = config_mod.Language;
 const Diagnostics = @import("diagnostics.zig").Diagnostics;
 const fsutil = @import("fsutil.zig");
 const paths = @import("paths.zig");
@@ -20,33 +20,29 @@ const Date = value_mod.Date;
 
 pub const PageKind = enum { home, section, page };
 
-/// A non-Markdown file found under `content/` and published next to its page.
 pub const ContentAsset = struct {
-    source_path: []const u8, // relative to content/
-    dest_path: []const u8, // relative to the output dir
-    url: []const u8, // site-relative URL (includes the base path)
-    name: []const u8, // path relative to the owning bundle (or the file name)
-    hash: u64, // size + mtime fingerprint
+    source_path: []const u8,
+    dest_path: []const u8,
+    url: []const u8,
+    name: []const u8,
+    hash: u64,
 };
 
 pub const StaticFile = struct {
-    abs_root: []const u8, // root dir (static/ or themes/<name>/static/)
-    rel_path: []const u8, // relative path inside static dir
+    abs_root: []const u8,
+    rel_path: []const u8,
     hash: u64,
 };
 
 pub const TermRef = struct { taxonomy: usize, term: usize };
 
-/// The language a `Site` is built for.
 pub const Lang = struct {
     code: []const u8 = "",
     name: []const u8 = "",
-    /// Output directory of this language: "" for the default language, else its code.
     prefix: []const u8 = "",
     index: usize = 0,
 };
 
-/// The same page in another language.
 pub const Translation = struct {
     lang: []const u8,
     name: []const u8,
@@ -56,13 +52,13 @@ pub const Translation = struct {
 
 pub const Page = struct {
     kind: PageKind,
-    source_path: []const u8, // relative to content/
-    section: []const u8, // top-level section ("blog", "docs", "")
-    section_path: []const u8, // full section path ("docs/guides", "blog", "")
+    source_path: []const u8,
+    section: []const u8,
+    section_path: []const u8,
     title: []const u8,
     slug: []const u8,
-    url: []const u8, // e.g. "/blog/hello/" or "/" (prefixed with the base path)
-    output_path: []const u8, // e.g. "blog/hello/index.html" or "index.html"
+    url: []const u8,
+    output_path: []const u8,
     date: ?Date = null,
     lastmod: ?Date = null,
     draft: bool = false,
@@ -77,14 +73,11 @@ pub const Page = struct {
     params: value_mod.Map = .empty,
     raw_body: []const u8 = "",
     content_hash: u64 = 0,
-    /// Files that belong to this page's bundle.
     resources: []const ContentAsset = &.{},
-    /// Source path without the language suffix; equal across translations of a page.
     translation_key: []const u8 = "",
     translations: []const Translation = &.{},
     term_refs: []const TermRef = &.{},
 
-    // Populated during the Markdown rendering pass
     html: []const u8 = "",
     summary_html: []const u8 = "",
     plain_text: []const u8 = "",
@@ -92,26 +85,20 @@ pub const Page = struct {
     word_count: usize = 0,
     reading_time: usize = 0,
 
-    // Navigation & relationships (indices into Site.pages)
     prev_in_section: ?usize = null,
     next_in_section: ?usize = null,
     related: []const usize = &.{},
 
-    /// Metadata map shared by every template context that mentions this page
-    /// (`site.pages`, paginators, `page.next`, ...). Built once by `Site.buildValues`.
     value: Value = .null_val,
 
-    /// Copy the rendered fields into the shared metadata map. The map was sized
-    /// for these keys up front, so existing copies of the map observe the update.
+    /// Populate rendered fields into the pre-sized shared metadata map.
     pub fn publishRendered(self: *Page) void {
         if (self.value != .map) return;
-        const summary = self.summary_override orelse self.summary_html;
-        self.value.map.getPtr("summary").?.* = .{ .safe_string = summary };
+        self.value.map.getPtr("summary").?.* = if (self.summary_override) |s| .{ .string = s } else .{ .safe_string = self.summary_html };
         self.value.map.getPtr("word_count").?.* = .{ .int_val = @intCast(self.word_count) };
         self.value.map.getPtr("reading_time").?.* = .{ .int_val = @intCast(self.reading_time) };
     }
 
-    /// Full template value for rendering this page itself (metadata + body).
     pub fn fullValue(self: *const Page, allocator: std.mem.Allocator, site: *const Site) !Value {
         var map: value_mod.Map = .empty;
         const base = if (self.value == .map) self.value.map else value_mod.Map.empty;
@@ -158,13 +145,12 @@ pub const Page = struct {
 };
 
 pub const Section = struct {
-    path: []const u8, // source directory, e.g. "blog" or "docs/guides"
-    url_path: []const u8, // slugified path used in URLs and output paths
+    path: []const u8,
+    url_path: []const u8,
     title: []const u8,
     url: []const u8,
     weight: i64 = 0,
     index_page: ?usize = null,
-    /// Regular pages in this section and all of its sub-sections, sorted.
     pages: std.ArrayListUnmanaged(usize) = .empty,
     subsections: std.ArrayListUnmanaged([]const u8) = .empty,
 };
@@ -196,19 +182,11 @@ pub const Site = struct {
     static_files: []StaticFile = &.{},
     assets: []ContentAsset = &.{},
     lang: Lang = .{},
-    /// UI strings for `t("key")`, with the default language as fallback.
     strings: Value = Value.emptyMap(),
-    /// Leaf bundle directory -> index of this language's page for it.
     leaf_pages: std.StringHashMapUnmanaged(usize) = .empty,
-    /// Source path relative to `content/` -> published URL, for pages and assets.
-    /// Lets Markdown link to `other-post.md` or `../img/chart.png` directly.
     source_urls: std.StringHashMapUnmanaged([]const u8) = .empty,
-    /// Template value for `site`, built by `buildValues`.
     value: Value = .null_val,
 
-    /// Build the shared template values: one metadata map per page plus `site`.
-    /// Call once after loading; rendered fields are filled in later through
-    /// `Page.publishRendered`.
     pub fn buildValues(self: *Site, allocator: std.mem.Allocator, all: []const Site) !void {
         for (self.pages) |*page| page.value = try buildPageValue(allocator, page, self, all);
 
@@ -231,7 +209,6 @@ pub const Site = struct {
         try site_map.map.put(allocator, "pages", try self.pageList(allocator, self.regular_pages));
         if (self.home_page) |hi| try site_map.map.put(allocator, "home", self.pages[hi].value);
 
-        // site.sections: top-level sections in navigation order
         var sections_list = Value.emptyList();
         var sit = self.sections.iterator();
         while (sit.next()) |entry| {
@@ -241,7 +218,6 @@ pub const Site = struct {
         }
         try site_map.map.put(allocator, "sections", sections_list);
 
-        // site.taxonomies.<plural> -> list of { name, slug, url, count, pages }
         var tax_map = Value.emptyMap();
         var tit = self.taxonomies.iterator();
         while (tit.next()) |entry| {
@@ -292,19 +268,15 @@ pub const Site = struct {
         return terms_list;
     }
 
-    /// Path relative to the output root for a path inside this language's tree
-    /// ("blog/x/" -> "fr/blog/x/" for a non-default language).
     pub fn outRel(self: *const Site, allocator: std.mem.Allocator, rel: []const u8) ![]const u8 {
         if (self.lang.prefix.len == 0) return rel;
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.lang.prefix, rel });
     }
 
-    /// URL of this language's home page ("/", "/fr/", "/base/fr/").
     pub fn homeUrl(self: *const Site, allocator: std.mem.Allocator) ![]u8 {
         return self.urlFor(allocator, try self.outRel(allocator, ""));
     }
 
-    /// Site-relative URL for a path relative to the output root ("blog/x/" -> "/base/blog/x/").
     pub fn urlFor(self: *const Site, allocator: std.mem.Allocator, rel: []const u8) ![]u8 {
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.config.base_path, std.mem.trimStart(u8, rel, "/") });
     }
@@ -315,9 +287,6 @@ fn buildPageValue(allocator: std.mem.Allocator, page: *const Page, site: *const 
     try map.ensureTotalCapacity(allocator, 24 + page.taxonomies.count());
     map.putAssumeCapacity("lang", .{ .string = site.lang.code });
     if (all.len > 1) {
-        // page.translations: this page in other languages (for hreflang links).
-        // page.languages: every language, pointing at the translation when there is one
-        // and at that language's home page otherwise (for language switchers).
         var translations = Value.emptyList();
         var languages = Value.emptyList();
         for (all) |*other| {
@@ -356,8 +325,7 @@ fn buildPageValue(allocator: std.mem.Allocator, page: *const Page, site: *const 
     const section_url: []const u8 = if (site.sections.get(page.section)) |sec| sec.url else "";
     map.putAssumeCapacity("section_url", .{ .string = section_url });
     map.putAssumeCapacity("description", .{ .string = page.description });
-    // Rendered fields: reserved now, filled in by `Page.publishRendered`.
-    map.putAssumeCapacity("summary", .{ .safe_string = page.summary_override orelse "" });
+    map.putAssumeCapacity("summary", if (page.summary_override) |s| .{ .string = s } else .{ .safe_string = "" });
     map.putAssumeCapacity("word_count", .{ .int_val = 0 });
     map.putAssumeCapacity("reading_time", .{ .int_val = 0 });
     map.putAssumeCapacity("weight", .{ .int_val = page.weight });
@@ -366,7 +334,6 @@ fn buildPageValue(allocator: std.mem.Allocator, page: *const Page, site: *const 
     if (page.lastmod) |lm| map.putAssumeCapacity("lastmod", .{ .date = lm });
     map.putAssumeCapacity("params", .{ .map = page.params });
 
-    // Taxonomy lists are exposed directly (page.tags, page.categories, custom taxonomies)
     var tit = page.taxonomies.iterator();
     while (tit.next()) |entry| {
         var tlist = Value.emptyList();
@@ -382,9 +349,6 @@ pub const LoadOptions = struct {
     build_future: bool = false,
 };
 
-/// Load the whole site: one `Site` per configured language (a single one for
-/// sites without `[languages]`). The default language comes first and owns the
-/// static files.
 pub fn loadSites(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -394,7 +358,6 @@ pub fn loadSites(
     opts: LoadOptions,
     diagnostics: *Diagnostics,
 ) ![]Site {
-    // 1. data/ files (.toml, .yaml, .yml, .json), static/ files, UI strings
     const data_res = try loadDataDir(allocator, io, site_root, "data", diagnostics);
     const strings_res = try loadDataDir(allocator, io, site_root, "i18n", diagnostics);
     const static_files = try scanStaticFiles(allocator, io, site_root, config.theme);
@@ -417,26 +380,35 @@ pub fn loadSites(
     }
     sites[0].static_files = static_files;
 
-    // 2. content/: read once, assemble per language
     const today = Date.nowUtc(io);
     if (try scanFiles(allocator, io, workers, site_root, config.languages)) |scan| {
         for (sites) |*site| try assemblePages(allocator, &scan, site, opts, today, diagnostics);
         try assignAssets(allocator, &scan, sites);
     }
     try linkTranslations(allocator, sites);
-
-    // 3. sections, taxonomies, prev/next, related pages
     for (sites) |*site| try organizeSite(allocator, io, workers, site);
     return sites;
 }
 
-/// Strings for `t("key")`: the default language's table overlaid with this
-/// language's. A value is either a plain string or a table with an `other`
-/// key (the layout Hugo's i18n files use).
+fn findMapIgnoreCase(val: Value, key: []const u8) ?Value {
+    if (val != .map) return null;
+    if (val.map.get(key)) |exact| return exact;
+    var it = val.map.iterator();
+    while (it.next()) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, key)) return entry.value_ptr.*;
+    }
+    return null;
+}
+
 fn languageStrings(allocator: std.mem.Allocator, all: Value, default_code: []const u8, code: []const u8) !Value {
     var out = Value.emptyMap();
-    for ([_][]const u8{ default_code, code }) |lang| {
-        const table = all.get(lang) orelse continue;
+    const layers = if (std.ascii.eqlIgnoreCase(default_code, code))
+        &[_][]const u8{code}
+    else
+        &[_][]const u8{ default_code, code };
+
+    for (layers) |lang| {
+        const table = findMapIgnoreCase(all, lang) orelse continue;
         if (table != .map) continue;
         var it = table.map.iterator();
         while (it.next()) |entry| {
@@ -456,12 +428,6 @@ const DataLoadResult = struct {
     hash: u64,
 };
 
-fn lessThanString(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
-/// Relative paths of all visible files under `dir`, sorted so builds are
-/// reproducible regardless of directory iteration order.
 fn listFilesSorted(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     var walker = try dir.walk(allocator);
@@ -472,7 +438,7 @@ fn listFilesSorted(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![
         if (paths.hasAnyHiddenSegment(rel)) continue;
         try files.append(allocator, rel);
     }
-    sorting.sort([]const u8, files.items, {}, lessThanString);
+    sorting.sort([]const u8, files.items, {}, sorting.lessThanString);
     return files.toOwnedSlice(allocator);
 }
 
@@ -495,7 +461,10 @@ fn loadDataDir(allocator: std.mem.Allocator, io: std.Io, site_root: []const u8, 
         if (!is_toml and !is_yaml and !is_json) continue;
 
         const display = try std.fmt.allocPrint(allocator, dir_name ++ "/{s}", .{rel});
-        const raw = try fsutil.readFileAlloc(dir, io, rel, allocator, 64 * 1024 * 1024);
+        const raw = fsutil.readFileAlloc(dir, io, rel, allocator, 64 * 1024 * 1024) catch |err| switch (err) {
+            error.IsDir => continue,
+            else => return err,
+        };
         hasher.update(rel);
         hasher.update(&.{0});
         hasher.update(raw);
@@ -503,17 +472,20 @@ fn loadDataDir(allocator: std.mem.Allocator, io: std.Io, site_root: []const u8, 
 
         var err_info: value_mod.ParseErrorInfo = .{};
         const parsed: Value = if (is_toml)
-            toml.parse(allocator, raw, &err_info) catch {
+            toml.parse(allocator, raw, &err_info) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try diagnostics.errAt("data-parse", display, err_info.line, err_info.column, err_info.message);
                 continue;
             }
         else if (is_yaml)
-            yaml.parse(allocator, raw, &err_info) catch {
+            yaml.parse(allocator, raw, &err_info) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try diagnostics.errAt("data-parse", display, err_info.line, err_info.column, err_info.message);
                 continue;
             }
         else
-            json_value.parse(allocator, raw) catch {
+            json_value.parse(allocator, raw) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try diagnostics.err("data-parse", display, null, "Invalid JSON data file");
                 continue;
             };
@@ -584,7 +556,11 @@ fn collectStaticDir(
         if (entry.kind == .directory) continue;
         const rel = try paths.toUrlPath(allocator, entry.path);
         if (paths.hasAnyHiddenSegment(rel)) continue;
-        const stat = try dir.statFile(io, entry.path, .{});
+        const stat = dir.statFile(io, entry.path, .{}) catch |err| switch (err) {
+            error.IsDir => continue,
+            else => return err,
+        };
+        if (stat.kind == .directory) continue;
         try files.put(allocator, rel, .{
             .abs_root = dir_path,
             .rel_path = rel,
@@ -596,29 +572,22 @@ fn collectStaticDir(
 const RawFile = struct {
     rel_path: []const u8,
     dir_path: []const u8,
-    /// File name without any language suffix ("index.fr.md" -> "index.md").
     base_name: []const u8,
     stat_hash: u64,
-    /// Index into the configured languages (0 = default language).
     lang: usize = 0,
-    /// Language-neutral path: `rel_path` without the language suffix or the
-    /// language's content directory. Shared by all translations.
     key: []const u8 = "",
-    /// True for files inside a language's own content directory; such a
-    /// non-Markdown file belongs to that language only.
-    owned: bool = false,
+    in_lang_dir: bool = false,
 
     fn lessThan(_: void, a: RawFile, b: RawFile) bool {
         return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
     }
 };
 
-/// Result of reading and parsing one Markdown file on a worker thread.
 const Loaded = struct {
-    source: []const u8 = "",
     hash: u64 = 0,
     fm: frontmatter.FrontmatterResult = undefined,
     ok: bool = false,
+    oom: bool = false,
     err_code: []const u8 = "",
     err_line: ?usize = null,
     err_column: ?usize = null,
@@ -635,11 +604,19 @@ const LoadCtx = struct {
         const keep = worker.keep.allocator();
         const out = &self.loaded[index];
         const source = fsutil.readFileAlloc(self.dir, self.io, self.files[index].rel_path, keep, 64 * 1024 * 1024) catch |err| {
+            if (err == error.OutOfMemory) {
+                out.oom = true;
+                return;
+            }
             out.* = .{ .err_code = "content-read", .err_message = @errorName(err) };
             return;
         };
         var fm_err: value_mod.ParseErrorInfo = .{};
         const fm = frontmatter.extract(keep, source, &fm_err) catch |err| {
+            if (err == error.OutOfMemory) {
+                out.oom = true;
+                return;
+            }
             out.* = .{
                 .err_code = "frontmatter-parse",
                 .err_line = fm_err.line,
@@ -648,7 +625,7 @@ const LoadCtx = struct {
             };
             return;
         };
-        out.* = .{ .source = source, .hash = std.hash.Wyhash.hash(0, source), .fm = fm, .ok = true };
+        out.* = .{ .hash = std.hash.Wyhash.hash(0, source), .fm = fm, .ok = true };
     }
 };
 
@@ -660,20 +637,11 @@ fn isBranchFile(base_name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(base_name, "_index.md");
 }
 
-/// Front matter value as text, accepting scalars (`title: 2024`).
 fn fmString(allocator: std.mem.Allocator, data: Value, key: []const u8) !?[]const u8 {
     const v = data.get(key) orelse return null;
     return v.coerceString(allocator);
 }
 
-fn fmStringAny(allocator: std.mem.Allocator, data: Value, comptime keys: []const []const u8) !?[]const u8 {
-    inline for (keys) |key| {
-        if (try fmString(allocator, data, key)) |s| return s;
-    }
-    return null;
-}
-
-/// A string or list of strings (`tags: zig` and `tags: [zig, 2024]` both work).
 fn fmStringList(allocator: std.mem.Allocator, data: Value, key: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const v = data.get(key) orelse return &.{};
@@ -702,8 +670,7 @@ fn fmDate(data: Value, comptime keys: []const []const u8, source_path: []const u
     return null;
 }
 
-/// Normalise a user-supplied URL path (front matter `url`, aliases) to a clean
-/// relative path. Returns null when it would escape the output directory.
+/// Normalize a user-supplied URL path; returns null if it escapes the output dir.
 pub fn cleanUrlPath(allocator: std.mem.Allocator, raw: []const u8) !?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -716,7 +683,7 @@ pub fn cleanUrlPath(allocator: std.mem.Allocator, raw: []const u8) !?[]const u8 
             out.deinit(allocator);
             return null;
         }
-        for (segment) |ch| if (ch < 0x20) {
+        for (segment) |ch| if (ch < 0x20 or ch == 0x7f) {
             out.deinit(allocator);
             return null;
         };
@@ -732,19 +699,21 @@ fn joinUrlPath(allocator: std.mem.Allocator, dir: []const u8, name: []const u8) 
     return std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name });
 }
 
-/// Everything found under content/, read and parsed once for all languages.
 const Scan = struct {
     md_files: []const RawFile,
     loaded: []const Loaded,
     asset_files: []const RawFile,
-    /// Directories that are leaf bundles (contain an `index.md` in any language).
-    leaf_dirs: std.StringHashMapUnmanaged(void),
+    shared_leaf_dirs: std.StringHashMapUnmanaged(void),
+    lang_leaf_dirs: []std.StringHashMapUnmanaged(void),
+
+    fn leafDirsFor(self: *const Scan, file: RawFile) *const std.StringHashMapUnmanaged(void) {
+        return if (file.in_lang_dir) &self.lang_leaf_dirs[file.lang] else &self.shared_leaf_dirs;
+    }
 };
 
 const LangSplit = struct { lang: usize, base_name: []const u8 };
 
-/// "about.fr.md" with `fr` configured -> language 1, "about.md".
-fn splitLanguage(allocator: std.mem.Allocator, base_name: []const u8, langs: []const @import("config.zig").Language) !LangSplit {
+fn splitLanguage(allocator: std.mem.Allocator, base_name: []const u8, langs: []const Language) !LangSplit {
     const stem = std.fs.path.stem(base_name);
     const inner = std.fs.path.extension(stem);
     if (inner.len > 1) {
@@ -762,7 +731,7 @@ fn scanFiles(
     io: std.Io,
     workers: *pool_mod.Pool,
     site_root: []const u8,
-    langs: []const @import("config.zig").Language,
+    langs: []const Language,
 ) !?Scan {
     const content_path = try std.fs.path.join(allocator, &.{ site_root, "content" });
     var content_dir = fsutil.openDirPath(io, content_path, .{ .iterate = true }) catch |err| switch (err) {
@@ -773,7 +742,9 @@ fn scanFiles(
 
     var md_files: std.ArrayList(RawFile) = .empty;
     var asset_files: std.ArrayList(RawFile) = .empty;
-    var leaf_dirs = std.StringHashMapUnmanaged(void).empty;
+    var shared_leaf_dirs = std.StringHashMapUnmanaged(void).empty;
+    const lang_leaf_dirs = try allocator.alloc(std.StringHashMapUnmanaged(void), @max(langs.len, 1));
+    @memset(lang_leaf_dirs, .empty);
 
     var walker = try content_dir.walk(allocator);
     defer walker.deinit();
@@ -781,65 +752,71 @@ fn scanFiles(
         if (entry.kind == .directory) continue;
         const rel = try paths.toUrlPath(allocator, entry.path);
         if (paths.hasAnyHiddenSegment(rel)) continue;
-        // A file under a language's content directory (content/fr/...) belongs to
-        // that language; the rest of its path is what it shares with its translations.
+
         var dir_lang: ?usize = null;
+        var best_len: usize = 0;
         var neutral = rel;
         for (langs, 0..) |lang, i| {
             const dir = lang.content_dir;
-            if (dir.len > 0 and rel.len > dir.len + 1 and std.mem.startsWith(u8, rel, dir) and rel[dir.len] == '/') {
+            if (dir.len > best_len and rel.len > dir.len + 1 and std.mem.startsWith(u8, rel, dir) and rel[dir.len] == '/') {
+                best_len = dir.len;
                 dir_lang = i;
                 neutral = rel[dir.len + 1 ..];
-                break;
             }
         }
         const dir_path = paths.dirname(neutral);
         const base_name = paths.basename(neutral);
         if (std.ascii.eqlIgnoreCase(std.fs.path.extension(rel), ".md")) {
-            // Inside a language directory the directory decides; elsewhere the file name does.
             const split: LangSplit = if (dir_lang) |i| .{ .lang = i, .base_name = base_name } else try splitLanguage(allocator, base_name, langs);
-            if (isIndexFile(split.base_name) and dir_path.len > 0) try leaf_dirs.put(allocator, dir_path, {});
+            if (isIndexFile(split.base_name) and dir_path.len > 0) {
+                const leaf_map = if (dir_lang != null) &lang_leaf_dirs[split.lang] else &shared_leaf_dirs;
+                try leaf_map.put(allocator, dir_path, {});
+            }
             try md_files.append(allocator, .{
                 .rel_path = rel,
                 .dir_path = dir_path,
                 .base_name = split.base_name,
-                // Markdown is hashed by content when it is read; only copied files need a stat.
                 .stat_hash = 0,
                 .lang = split.lang,
                 .key = if (split.base_name.ptr == base_name.ptr) neutral else try joinUrlPath(allocator, dir_path, split.base_name),
-                .owned = dir_lang != null,
+                .in_lang_dir = dir_lang != null,
             });
         } else {
+            const stat = content_dir.statFile(io, entry.path, .{}) catch |err| switch (err) {
+                error.IsDir => continue,
+                else => return err,
+            };
+            if (stat.kind == .directory) continue;
             try asset_files.append(allocator, .{
                 .rel_path = rel,
                 .dir_path = dir_path,
                 .base_name = base_name,
-                .stat_hash = fsutil.hashFileStat(rel, try content_dir.statFile(io, entry.path, .{})),
+                .stat_hash = fsutil.hashFileStat(rel, stat),
                 .lang = dir_lang orelse 0,
                 .key = neutral,
-                .owned = dir_lang != null,
+                .in_lang_dir = dir_lang != null,
             });
         }
     }
-    // Directory iteration order is filesystem-specific; sort for reproducible builds.
+
     sorting.sort(RawFile, md_files.items, {}, RawFile.lessThan);
     sorting.sort(RawFile, asset_files.items, {}, RawFile.lessThan);
 
-    // Read + hash + parse front matter in parallel; pages are assembled sequentially.
     const loaded = try allocator.alloc(Loaded, md_files.items.len);
     @memset(loaded, .{});
     const load_ctx = LoadCtx{ .io = io, .dir = content_dir, .files = md_files.items, .loaded = loaded };
     workers.run(io, md_files.items.len, &load_ctx, LoadCtx.task);
+    for (loaded) |ld| if (ld.oom) return error.OutOfMemory;
 
     return .{
         .md_files = try md_files.toOwnedSlice(allocator),
         .loaded = loaded,
         .asset_files = try asset_files.toOwnedSlice(allocator),
-        .leaf_dirs = leaf_dirs,
+        .shared_leaf_dirs = shared_leaf_dirs,
+        .lang_leaf_dirs = lang_leaf_dirs,
     };
 }
 
-/// Build `site.pages` from the files that belong to the site's language.
 fn assemblePages(
     allocator: std.mem.Allocator,
     scan: *const Scan,
@@ -859,9 +836,10 @@ fn assemblePages(
             continue;
         }
         const is_index = isIndexFile(mf.base_name);
-        // Markdown nested inside a leaf bundle belongs to that bundle, not to the site tree.
-        if (!is_index and outermostLeafDir(mf.dir_path, &scan.leaf_dirs) != null) continue;
-        if (is_index and mf.dir_path.len > 0 and outermostLeafDir(paths.dirname(mf.dir_path), &scan.leaf_dirs) != null) continue;
+        const leaf_dirs = scan.leafDirsFor(mf);
+        // Markdown nested inside a leaf bundle belongs to that bundle, not the site tree.
+        if (!is_index and outermostLeafDir(mf.dir_path, leaf_dirs) != null) continue;
+        if (is_index and mf.dir_path.len > 0 and outermostLeafDir(paths.dirname(mf.dir_path), leaf_dirs) != null) continue;
 
         const fm = ld.fm;
         const is_branch = isBranchFile(mf.base_name);
@@ -889,7 +867,6 @@ fn assemblePages(
         }
         const lastmod = (try fmDate(fm.data, &.{"lastmod"}, display, diagnostics)) orelse date;
 
-        // Section, slug, and URL path (relative to this language's root, no leading slash)
         var section_path: []const u8 = "";
         var page_slug: []const u8 = "";
         var rel_url: []const u8 = "";
@@ -900,8 +877,6 @@ fn assemblePages(
             page_slug = try slug.slugify(allocator, paths.basename(section_path));
             rel_url = try slug.urlizePath(allocator, section_path);
         } else if (kind == .page) {
-            // content/blog/my-post/index.md -> section "blog", slug "my-post"
-            // content/blog/hello.md         -> section "blog", slug "hello"
             section_path = if (is_leaf) paths.dirname(mf.dir_path) else mf.dir_path;
             const default_slug = if (is_leaf) paths.basename(mf.dir_path) else std.fs.path.stem(mf.base_name);
             page_slug = try slug.slugify(allocator, raw_slug orelse default_slug);
@@ -915,14 +890,13 @@ fn assemblePages(
             try std.fmt.allocPrint(allocator, "{s}/index.html", .{rel_url});
         var url_tail: []const u8 = if (rel_url.len == 0) "" else try std.fmt.allocPrint(allocator, "{s}/", .{rel_url});
 
-        // Front matter `url` override
         if (try fmString(allocator, fm.data, "url")) |custom_url| {
             if (custom_url.len > 0) {
                 if (try cleanUrlPath(allocator, custom_url)) |cleaned| {
                     if (cleaned.len == 0) {
                         url_tail = "";
                         output_path = "index.html";
-                    } else if (std.mem.endsWith(u8, cleaned, ".html")) {
+                    } else if (std.ascii.endsWithIgnoreCase(cleaned, ".html")) {
                         url_tail = cleaned;
                         output_path = cleaned;
                     } else {
@@ -937,7 +911,6 @@ fn assemblePages(
         output_path = try site.outRel(allocator, output_path);
         const url = try site.urlFor(allocator, try site.outRel(allocator, url_tail));
 
-        // Title fallback chain: front matter -> first # heading -> humanized slug/section
         const title = blk: {
             if (try fmString(allocator, fm.data, "title")) |s| if (s.len > 0) break :blk s;
             if (findFirstH1(fm.body)) |h1| break :blk try allocator.dupe(u8, h1);
@@ -956,7 +929,6 @@ fn assemblePages(
             }
         }
 
-        // Taxonomies configured in cairn.toml
         var page_tax: std.StringArrayHashMapUnmanaged([]const []const u8) = .empty;
         var tax_it = site.config.taxonomies.iterator();
         while (tax_it.next()) |tentry| {
@@ -964,7 +936,6 @@ fn assemblePages(
             if (terms.len > 0) try page_tax.put(allocator, tentry.key_ptr.*, terms);
         }
 
-        // page.params: every front matter key, with an explicit [params] table taking precedence
         var params_map: value_mod.Map = .empty;
         if (fm.data == .map) {
             try params_map.ensureTotalCapacity(allocator, fm.data.map.count());
@@ -1013,9 +984,6 @@ fn assemblePages(
     site.pages = try pages.toOwnedSlice(allocator);
 }
 
-/// Publish non-Markdown files. Files inside a leaf bundle travel with the
-/// bundle's page (the default language's when it exists) and are listed as
-/// `page.resources` in every language; everything else keeps its directory.
 fn assignAssets(allocator: std.mem.Allocator, scan: *const Scan, sites: []Site) !void {
     const site_assets = try allocator.alloc(std.ArrayList(ContentAsset), sites.len);
     @memset(site_assets, .empty);
@@ -1027,13 +995,12 @@ fn assignAssets(allocator: std.mem.Allocator, scan: *const Scan, sites: []Site) 
 
     for (scan.asset_files) |af| {
         var asset: ContentAsset = undefined;
-        if (af.owned) {
-            // A file in a language's own content directory is published in that language's tree only.
+        if (af.in_lang_dir) {
             const site = &sites[af.lang];
             var name: []const u8 = af.base_name;
             var dest: []const u8 = undefined;
             var page_index: ?usize = null;
-            if (outermostLeafDir(af.dir_path, &scan.leaf_dirs)) |bundle_dir| {
+            if (outermostLeafDir(af.dir_path, &scan.lang_leaf_dirs[af.lang])) |bundle_dir| {
                 page_index = site.leaf_pages.get(bundle_dir) orelse continue;
                 name = af.key[bundle_dir.len + 1 ..];
                 dest = try joinUrlPath(allocator, paths.dirname(site.pages[page_index.?].output_path), name);
@@ -1043,10 +1010,10 @@ fn assignAssets(allocator: std.mem.Allocator, scan: *const Scan, sites: []Site) 
             asset = .{ .source_path = af.rel_path, .dest_path = dest, .url = try site.urlFor(allocator, dest), .name = name, .hash = af.stat_hash };
             try site_assets[af.lang].append(allocator, asset);
             if (page_index) |pi| try resources[af.lang][pi].append(allocator, asset);
-        } else if (outermostLeafDir(af.dir_path, &scan.leaf_dirs)) |bundle_dir| {
+        } else if (outermostLeafDir(af.dir_path, &scan.shared_leaf_dirs)) |bundle_dir| {
             const owner: usize = for (sites, 0..) |*site, si| {
                 if (site.leaf_pages.contains(bundle_dir)) break si;
-            } else continue; // the bundle's page was skipped in every language (draft, future, expired)
+            } else continue;
             const owner_page = &sites[owner].pages[sites[owner].leaf_pages.get(bundle_dir).?];
             const name = af.rel_path[bundle_dir.len + 1 ..];
             const dest = try joinUrlPath(allocator, paths.dirname(owner_page.output_path), name);
@@ -1069,25 +1036,21 @@ fn assignAssets(allocator: std.mem.Allocator, scan: *const Scan, sites: []Site) 
     }
 }
 
-/// Fill in `source_urls` (used to resolve Markdown links) and connect the
-/// translations of each page.
 fn linkTranslations(allocator: std.mem.Allocator, sites: []Site) !void {
-    // Any page can be linked by its real path from any language...
     for (sites) |*target| {
         for (sites) |*source| {
-            for (source.pages) |page| try target.source_urls.put(allocator, page.source_path, page.url);
+            for (source.pages) |*page| try target.source_urls.put(allocator, page.source_path, page.url);
         }
     }
-    // ...and a link to "post.md" from a French page prefers "post.fr.md".
     for (sites) |*site| {
-        for (site.pages) |page| try site.source_urls.put(allocator, page.translation_key, page.url);
+        for (site.pages) |*page| try site.source_urls.put(allocator, page.translation_key, page.url);
     }
     if (sites.len < 2) return;
 
     const Member = struct { site: usize, page: usize };
     var groups = std.StringHashMapUnmanaged(std.ArrayList(Member)).empty;
     for (sites, 0..) |*site, si| {
-        for (site.pages, 0..) |page, pi| {
+        for (site.pages, 0..) |*page, pi| {
             const gop = try groups.getOrPut(allocator, page.translation_key);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.append(allocator, .{ .site = si, .page = pi });
@@ -1110,8 +1073,6 @@ fn linkTranslations(allocator: std.mem.Allocator, sites: []Site) !void {
     }
 }
 
-/// The outermost leaf bundle directory containing `dir_path`, so nested
-/// `index.md` files stay resources of the outer bundle.
 fn outermostLeafDir(dir_path: []const u8, leaf_dirs: *const std.StringHashMapUnmanaged(void)) ?[]const u8 {
     var cur = dir_path;
     var found: ?[]const u8 = null;
@@ -1122,7 +1083,6 @@ fn outermostLeafDir(dir_path: []const u8, leaf_dirs: *const std.StringHashMapUnm
 }
 
 fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Pool, site: *Site) !void {
-    // Initialize configured taxonomies
     var cfg_tax_it = site.config.taxonomies.iterator();
     while (cfg_tax_it.next()) |te| {
         const plural = te.key_ptr.*;
@@ -1146,10 +1106,13 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
                 sec.title = page.title;
                 sec.weight = page.weight;
                 sec.url = page.url;
+                var parent = paths.dirname(page.section_path);
+                while (parent.len > 0) : (parent = paths.dirname(parent)) {
+                    _ = try ensureSection(allocator, site, parent);
+                }
             },
             .page => {
                 try regular.append(allocator, idx);
-                // Add to the immediate section and every ancestor section
                 var cur_sec = page.section_path;
                 while (cur_sec.len > 0) : (cur_sec = paths.dirname(cur_sec)) {
                     const sec = try ensureSection(allocator, site, cur_sec);
@@ -1159,9 +1122,6 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
         }
     }
 
-    // Sort regular pages: weight asc (if specified), then date desc, then title asc.
-    // Every listing uses this same order, so it is computed once and the other
-    // lists are ordered by each page's rank (a dense integer array).
     try sortPageIndices(allocator, regular.items, site.pages);
     site.regular_pages = try regular.toOwnedSlice(allocator);
     const rank = try allocator.alloc(u32, site.pages.len);
@@ -1169,7 +1129,6 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
     @memset(rank, 0);
     for (site.regular_pages, 0..) |pi, position| rank[pi] = @intCast(position);
 
-    // Sections in navigation order: weight, then path (never filesystem order)
     const SectionOrder = struct {
         sections: []const Section,
         pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
@@ -1194,7 +1153,6 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
             if (site.sections.getPtr(parent)) |psec| try psec.subsections.append(allocator, sec.path);
         }
 
-        // prev/next among pages that live directly in this section
         var prev: ?usize = null;
         for (sec.pages.items) |pi| {
             if (!std.mem.eql(u8, site.pages[pi].section_path, sec.path)) continue;
@@ -1206,7 +1164,6 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
         }
     }
 
-    // Index taxonomies in sorted page order
     for (site.regular_pages) |pi| {
         const page = &site.pages[pi];
         var refs: std.ArrayList(TermRef) = .empty;
@@ -1224,7 +1181,6 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
                         .url = try site.urlFor(allocator, try std.fmt.allocPrint(allocator, "{s}/{s}/", .{ tax.url_path, tslug })),
                     };
                 }
-                // A page listing the same term twice ("Zig", "zig") counts once.
                 const term_pages = &gop.value_ptr.pages;
                 if (term_pages.items.len == 0 or term_pages.items[term_pages.items.len - 1] != pi) {
                     try term_pages.append(allocator, pi);
@@ -1235,8 +1191,6 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
         page.term_refs = try refs.toOwnedSlice(allocator);
     }
 
-    // Terms alphabetically, so tag clouds and taxonomy pages are stable. Sorting
-    // moves terms around, so the pages' term references are remapped afterwards.
     const TermOrder = struct {
         terms: []const TaxonomyTerm,
         pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
@@ -1256,19 +1210,15 @@ fn organizeSite(allocator: std.mem.Allocator, io: std.Io, workers: *pool_mod.Poo
         for (@constCast(site.pages[pi].term_refs)) |*ref| ref.term = remaps[ref.taxonomy][ref.term];
     }
 
-    // Related pages via the taxonomy inverted index, one page per task.
     var related_ctx = RelatedCtx{ .site = site, .section_ids = try allocator.alloc(u32, site.pages.len) };
-    for (site.pages, related_ctx.section_ids) |p, *id| {
+    for (site.pages, related_ctx.section_ids) |*p, *id| {
         id.* = if (site.sections.getIndex(p.section)) |idx| @intCast(idx + 1) else 0;
     }
     workers.run(io, site.regular_pages.len, &related_ctx, RelatedCtx.task);
 }
 
-/// Scores the pages that share taxonomy terms with one page and keeps the best few.
 const RelatedCtx = struct {
     site: *Site,
-    /// Dense section ids: the scoring loop compares integers instead of chasing
-    /// strings through the (much larger, cache-unfriendly) page array.
     section_ids: []u32,
 
     const max_related = 5;
@@ -1279,7 +1229,6 @@ const RelatedCtx = struct {
         const page = &site.pages[pi];
         if (page.term_refs.len == 0) return;
 
-        // Scores live in a dense array; `touched` remembers which entries to read back.
         const scratch = worker.scratch.allocator();
         const scores = scratch.alloc(u32, site.pages.len) catch return;
         @memset(scores, 0);
@@ -1287,7 +1236,6 @@ const RelatedCtx = struct {
 
         for (page.term_refs) |ref| {
             const term_entry = site.taxonomies.values()[ref.taxonomy].terms.values()[ref.term];
-            // Cap huge catch-all terms at 200 neighbours to keep scaling linear
             const limit = @min(term_entry.pages.items.len, 200);
             for (term_entry.pages.items[0..limit]) |other_idx| {
                 if (other_idx == pi) continue;
@@ -1300,7 +1248,6 @@ const RelatedCtx = struct {
             }
         }
 
-        // Keep the best `max_related`: higher score first, then lower page index.
         var best: [max_related]usize = undefined;
         var best_len: usize = 0;
         for (touched.items) |cand| {
@@ -1334,8 +1281,6 @@ fn ensureSection(allocator: std.mem.Allocator, site: *Site, sec_path: []const u8
     return gop.value_ptr;
 }
 
-/// Sort page indices in listing order. Compact keys keep the comparator off the
-/// large `Page` structs except to break exact ties.
 fn sortPageIndices(allocator: std.mem.Allocator, indices: []usize, pages: []const Page) !void {
     const Key = struct { weight: i64, epoch: i64, dated: bool, idx: usize };
     const keys = try allocator.alloc(Key, indices.len);
@@ -1352,37 +1297,64 @@ fn sortPageIndices(allocator: std.mem.Allocator, indices: []usize, pages: []cons
     sorting.sort(Key, keys, pages, struct {
         fn lessThan(all: []const Page, a: Key, b: Key) bool {
             if (a.weight != b.weight) return a.weight < b.weight;
-            if (a.dated != b.dated) return a.dated; // dated pages before undated ones
-            if (a.epoch != b.epoch) return a.epoch > b.epoch; // newest first
+            if (a.dated != b.dated) return a.dated;
+            if (a.epoch != b.epoch) return a.epoch > b.epoch;
             const by_title = std.ascii.orderIgnoreCase(all[a.idx].title, all[b.idx].title);
             if (by_title != .eq) return by_title == .lt;
-            // Final tie-break keeps output identical across machines and filesystems.
             return std.mem.order(u8, all[a.idx].source_path, all[b.idx].source_path) == .lt;
         }
     }.lessThan);
     for (keys, indices) |key, *slot| slot.* = key.idx;
 }
 
-fn firstSegment(path: []const u8) []const u8 {
+pub fn firstSegment(path: []const u8) []const u8 {
     if (path.len == 0) return "";
     if (std.mem.indexOfScalar(u8, path, '/')) |idx| return path[0..idx];
     return path;
 }
 
-/// First level-1 ATX heading outside of fenced code blocks.
 fn findFirstH1(body: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, body, '\n');
-    var fence: ?u8 = null;
+    var fence_char: u8 = 0;
+    var fence_len: usize = 0;
     while (it.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (std.mem.startsWith(u8, line, "```") or std.mem.startsWith(u8, line, "~~~")) {
-            if (fence == null) fence = line[0] else if (fence.? == line[0]) fence = null;
-            continue;
+        const no_cr = std.mem.trimEnd(u8, raw, "\r");
+        var spaces: usize = 0;
+        while (spaces < no_cr.len and no_cr[spaces] == ' ' and spaces < 4) : (spaces += 1) {}
+        if (spaces >= 4) continue;
+        const line = no_cr[spaces..];
+
+        if (line.len >= 3 and (line[0] == '`' or line[0] == '~')) {
+            const ch = line[0];
+            var n: usize = 0;
+            while (n < line.len and line[n] == ch) : (n += 1) {}
+            if (n >= 3) {
+                const rest = std.mem.trim(u8, line[n..], " \t");
+                if (fence_char == 0) {
+                    if (ch == '~' or std.mem.indexOfScalar(u8, rest, '`') == null) {
+                        fence_char = ch;
+                        fence_len = n;
+                    }
+                    continue;
+                } else if (fence_char == ch and n >= fence_len and rest.len == 0) {
+                    fence_char = 0;
+                    fence_len = 0;
+                    continue;
+                }
+            }
         }
-        if (fence != null) continue;
-        if (std.mem.startsWith(u8, line, "# ")) {
-            const rest = std.mem.trim(u8, line[2..], " \t#");
-            if (rest.len > 0) return rest;
+        if (fence_char != 0) continue;
+
+        if (line.len >= 2 and line[0] == '#' and (line[1] == ' ' or line[1] == '\t')) {
+            var title = std.mem.trim(u8, line[2..], " \t");
+            // Strip optional CommonMark closing `#` sequence preceded by whitespace.
+            var end = title.len;
+            while (end > 0 and title[end - 1] == '#') : (end -= 1) {}
+            if (end == 0) continue;
+            if (end < title.len and (title[end - 1] == ' ' or title[end - 1] == '\t')) {
+                title = std.mem.trimEnd(u8, title[0..end], " \t");
+            }
+            if (title.len > 0) return title;
         }
     }
     return null;
@@ -1405,9 +1377,12 @@ pub fn humanizeName(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-test "first H1 ignores headings inside code fences" {
+test "first H1 ignores headings inside code fences and preserves C#" {
     try std.testing.expectEqualStrings("Real Title", findFirstH1("```sh\n# not a title\n```\n\n# Real Title\n").?);
     try std.testing.expect(findFirstH1("```sh\n# only a comment\n```\n") == null);
+    try std.testing.expect(findFirstH1("    # indented code\n") == null);
+    try std.testing.expectEqualStrings("C#", findFirstH1("# C#\n").?);
+    try std.testing.expectEqualStrings("Clean", findFirstH1("# Clean ###  \n").?);
 }
 
 test "url paths cannot escape the output directory" {

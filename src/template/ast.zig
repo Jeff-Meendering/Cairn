@@ -8,8 +8,7 @@ pub const Template = struct {
     macros: []const Macro = &.{},
 };
 
-/// `{% macro name(a, b="default") %}...{% endmacro %}`: a reusable fragment
-/// callable from any template as `{{ name(x, b=y) }}`.
+/// `{% macro name(a, b="default") %}...{% endmacro %}`
 pub const Macro = struct {
     name: []const u8,
     params: []const Param,

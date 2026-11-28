@@ -1,19 +1,3 @@
-//! Markdown renderer: CommonMark 0.31.2 plus Cairn's extensions.
-//!
-//! Pipeline (no general-purpose AST):
-//!   1. `Parser` runs the spec's line-by-line block algorithm and builds a
-//!      small tree of `Node`s. Leaf text lives in one shared `content` buffer
-//!      (only one leaf is ever open, so every leaf owns a contiguous range).
-//!   2. `Renderer` walks the tree; each leaf's text is scanned once into a flat
-//!      list of inline `Item`s (delimiter stack + bracket stack, no inline
-//!      tree) which is written straight to the output buffers.
-//!
-//! `Options.strict` gives pure CommonMark output. The default mode adds
-//! heading ids + TOC, GFM tables / strikethrough / task lists / bare URL
-//! autolinks, footnotes, `<!--more-->`, shortcode placeholders, syntax
-//! highlighting and lazy-loading images.
-//!
-//! The allocator is expected to be an arena: nothing is freed individually.
 const std = @import("std");
 const slug = @import("../slug.zig");
 const highlighter = @import("highlighter.zig");
@@ -22,12 +6,10 @@ const entities = @import("entities.zig");
 
 pub const ResolvedLink = struct {
     url: []const u8,
-    /// Intrinsic image size; emitted as `width`/`height` attributes when non-zero.
     width: u32 = 0,
     height: u32 = 0,
 };
 
-/// Rewrites a link or image destination. Return null to keep it unchanged.
 pub const LinkResolver = *const fn (
     ctx: ?*anyopaque,
     allocator: std.mem.Allocator,
@@ -39,14 +21,9 @@ pub const Options = struct {
     raw_html: bool = true,
     summary_length: usize = 200,
     highlight_code: bool = true,
-    /// Pre-rendered HTML fragments referenced from the source by placeholder
-    /// tokens (see `placeholderToken`). Used for shortcode output so that it is
-    /// never re-parsed as Markdown and survives `raw_html = false`.
     placeholders: []const []const u8 = &.{},
     resolve_link: ?LinkResolver = null,
     link_ctx: ?*anyopaque = null,
-    /// Pure CommonMark: no heading ids, GFM extensions, footnotes, `<!--more-->`,
-    /// placeholders, highlighting, bare-URL autolinks, `{#id}` or `loading="lazy"`.
     strict: bool = false,
 };
 
@@ -65,16 +42,11 @@ pub const RenderResult = struct {
     reading_time_minutes: usize,
 };
 
-/// Containers (blockquotes, lists) nested deeper than this are not opened; the
-/// markers stay literal text. Bounds both the per-line container walk and the
-/// recursion depth of the block renderer. Inline parsing is iterative.
 const max_nesting = 64;
-/// Longest backtick run that can delimit a code span.
 const max_backticks = 80;
 const none: u32 = std.math.maxInt(u32);
 const placeholder_mark: u8 = 0;
 
-/// Token that stands in for `Options.placeholders[index]` inside Markdown source.
 pub fn placeholderToken(allocator: std.mem.Allocator, index: usize) ![]u8 {
     return std.fmt.allocPrint(allocator, "\x00{d}\x00", .{index});
 }
@@ -141,7 +113,6 @@ fn normalizeNewlines(allocator: std.mem.Allocator, src: []const u8) ![]const u8 
     return out.items;
 }
 
-// ───────────────────────────── character classes ─────────────────────────────
 
 fn charTable(comptime chars: []const u8) [256]bool {
     var table = [_]bool{false} ** 256;
@@ -183,13 +154,20 @@ fn decodeAt(s: []const u8, i: usize) u21 {
     if (i >= s.len) return '\n';
     const b = s[i];
     if (b < 0x80) return b;
-    const n: usize = if (b >= 0xF0) 4 else if (b >= 0xE0) 3 else if (b >= 0xC0) 2 else return 0xFFFD;
+    const n: usize = if (b >= 0xF0 and b <= 0xF4) 4 else if (b >= 0xE0 and b <= 0xEF) 3 else if (b >= 0xC2 and b <= 0xDF) 2 else return 0xFFFD;
     if (i + n > s.len) return 0xFFFD;
     var cp: u21 = b & (@as(u8, 0xFF) >> @intCast(n + 1));
     for (s[i + 1 .. i + n]) |cb| {
         if (cb & 0xC0 != 0x80) return 0xFFFD;
         cp = (cp << 6) | (cb & 0x3F);
     }
+    const min_cp: u21 = switch (n) {
+        2 => 0x80,
+        3 => 0x800,
+        4 => 0x10000,
+        else => 0,
+    };
+    if (cp < min_cp or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return 0xFFFD;
     return cp;
 }
 
@@ -199,6 +177,9 @@ fn decodeBefore(s: []const u8, i: usize) u21 {
     var j = i - 1;
     if (s[j] < 0x80) return s[j];
     while (j > 0 and i - j < 4 and s[j] & 0xC0 == 0x80) j -= 1;
+    const lead = s[j];
+    const expected_len: usize = if (lead >= 0xF0 and lead <= 0xF4) 4 else if (lead >= 0xE0 and lead <= 0xEF) 3 else if (lead >= 0xC2 and lead <= 0xDF) 2 else return 0xFFFD;
+    if (j + expected_len != i) return 0xFFFD;
     return decodeAt(s, j);
 }
 
@@ -280,7 +261,7 @@ fn foldCodepoint(cp: u21) u21 {
     return switch (cp) {
         0xC0...0xD6, 0xD8...0xDE => cp + 0x20,
         0xDF, 0x1E9E => 0,
-        0x100...0x137, 0x14A...0x177, 0x1E00...0x1E95, 0x1EA0...0x1EFF, 0x460...0x481, 0x48A...0x4BF, 0x4D0...0x52F => cp | 1,
+        0x100...0x12F, 0x132...0x137, 0x14A...0x177, 0x1E00...0x1E95, 0x1EA0...0x1EFF, 0x460...0x481, 0x48A...0x4BF, 0x4D0...0x52F => cp | 1,
         0x139...0x148, 0x179...0x17E => if (cp & 1 == 1) cp + 1 else cp,
         0x178 => 0xFF,
         0x17F => 's',
@@ -341,7 +322,6 @@ fn normalizeLabel(buf: *std.ArrayList(u8), a: std.mem.Allocator, raw: []const u8
     return buf.items;
 }
 
-// ───────────────────────────── shared scanners ─────────────────────────────
 
 const Span = struct { start: usize, end: usize, next: usize };
 
@@ -377,7 +357,7 @@ fn scanLinkDest(s: []const u8, pos: usize) ?Span {
             switch (s[i]) {
                 '>' => return .{ .start = pos + 1, .end = i, .next = i + 1 },
                 '<', '\n' => return null,
-                '\\' => i += 2,
+                '\\' => i += if (i + 1 < s.len and ascii_punct[s[i + 1]]) 2 else 1,
                 else => i += 1,
             }
         }
@@ -620,7 +600,6 @@ fn isThematicBreak(s: []const u8) bool {
     return count >= 3;
 }
 
-// ───────────────────────────── Cairn extension scanners ─────────────────────────────
 
 const PlaceholderRef = struct { index: usize, len: usize };
 
@@ -664,17 +643,21 @@ fn splitHeadingId(text: []const u8) HeadingAttr {
 
 const Alignment = enum(u8) { none, left, center, right };
 
-/// Iterates the cells of a GFM table row: splits on `|` that is neither
-/// backslash-escaped nor inside a code span; cells are trimmed.
 const CellIter = struct {
     s: []const u8,
     pos: usize = 0,
     done: bool = false,
+    bt_scanned: bool = false,
+    bt_pos: [max_backticks + 1]usize = @splat(0),
 
     fn init(line: []const u8) CellIter {
         var s = std.mem.trim(u8, line, " \t");
         if (s.len > 0 and s[0] == '|') s = s[1..];
-        if (s.len > 0 and s[s.len - 1] == '|' and (s.len < 2 or s[s.len - 2] != '\\')) s = s[0 .. s.len - 1];
+        if (s.len > 0 and s[s.len - 1] == '|') {
+            var bs: usize = 0;
+            while (bs + 1 < s.len and s[s.len - 2 - bs] == '\\') : (bs += 1) {}
+            if (bs % 2 == 0) s = s[0 .. s.len - 1];
+        }
         return .{ .s = s };
     }
 
@@ -683,16 +666,43 @@ const CellIter = struct {
         const s = it.s;
         const start = it.pos;
         var i = start;
-        var in_code = false;
-        while (i < s.len) : (i += 1) {
+        while (i < s.len) {
             const c = s[i];
             if (c == '\\' and i + 1 < s.len) {
-                i += 1;
+                i += 2;
             } else if (c == '`') {
-                in_code = !in_code;
-            } else if (c == '|' and !in_code) {
+                var ticks: usize = 0;
+                while (i + ticks < s.len and s[i + ticks] == '`') : (ticks += 1) {}
+                if (ticks > max_backticks or (it.bt_scanned and it.bt_pos[ticks] <= i)) {
+                    i += ticks;
+                    continue;
+                }
+                var k = i + ticks;
+                var closed = false;
+                while (k < s.len) {
+                    if (s[k] == '`') {
+                        var ct: usize = 0;
+                        while (k + ct < s.len and s[k + ct] == '`') : (ct += 1) {}
+                        if (ct == ticks) {
+                            i = k + ct;
+                            closed = true;
+                            break;
+                        }
+                        if (!it.bt_scanned and ct <= max_backticks) it.bt_pos[ct] = k;
+                        k += ct;
+                    } else {
+                        k += 1;
+                    }
+                }
+                if (!closed) {
+                    it.bt_scanned = true;
+                    i += ticks;
+                }
+            } else if (c == '|') {
                 it.pos = i + 1;
                 return std.mem.trim(u8, s[start..i], " \t");
+            } else {
+                i += 1;
             }
         }
         it.done = true;
@@ -784,7 +794,6 @@ fn bareUrlAt(s: []const u8, run_start: usize, colon: usize, in_brackets: bool) ?
     return .{ .start = start, .end = end };
 }
 
-// ───────────────────────────── block structure ─────────────────────────────
 
 const Kind = enum(u8) {
     document,
@@ -1491,7 +1500,6 @@ const Parser = struct {
     }
 };
 
-// ───────────────────────────── inlines + HTML output ─────────────────────────────
 
 const ItemKind = enum(u8) {
     text,
@@ -1664,7 +1672,7 @@ const Renderer = struct {
                     try r.lit("<pre><code>");
                 }
                 if (!r.strict and r.opts.highlight_code and lang.len > 0) {
-                    try r.lit(try highlighter.highlight(a, code, lang));
+                    try highlighter.appendHighlighted(&r.out, a, code, lang);
                 } else {
                     try r.esc(&r.out, code);
                 }
@@ -1692,10 +1700,12 @@ const Renderer = struct {
             if (child) |first| {
                 if (first.kind == .paragraph) {
                     const text = r.content[first.start..first.end];
-                    if (std.mem.startsWith(u8, text, "[ ] ")) {
-                        task = false;
-                    } else if (std.mem.startsWith(u8, text, "[x] ") or std.mem.startsWith(u8, text, "[X] ")) {
-                        task = true;
+                    if (text.len >= 4 and text[0] == '[' and text[2] == ']' and isSpaceOrTab(text[3])) {
+                        if (text[1] == ' ') {
+                            task = false;
+                        } else if (text[1] == 'x' or text[1] == 'X') {
+                            task = true;
+                        }
                     }
                 }
             }
@@ -1769,8 +1779,16 @@ const Renderer = struct {
             gop.value_ptr.* = 1;
             return base;
         }
-        gop.value_ptr.* += 1;
-        return std.fmt.allocPrint(r.a, "{s}-{d}", .{ base, gop.value_ptr.* });
+        var suffix = gop.value_ptr.* + 1;
+        while (true) : (suffix += 1) {
+            const candidate = try std.fmt.allocPrint(r.a, "{s}-{d}", .{ base, suffix });
+            const cand_gop = try r.heading_ids.getOrPut(r.a, candidate);
+            if (!cand_gop.found_existing) {
+                cand_gop.value_ptr.* = 1;
+                if (r.heading_ids.getPtr(base)) |ptr| ptr.* = suffix;
+                return candidate;
+            }
+        }
     }
 
     fn renderTable(r: *Renderer, n: *Node) !void {
@@ -2502,7 +2520,11 @@ fn appendUrl(out: *std.ArrayList(u8), a: std.mem.Allocator, url: []const u8) !vo
     const hex = "0123456789ABCDEF";
     var start: usize = 0;
     for (url, 0..) |c, i| {
-        if (url_safe[c]) continue;
+        if (c == '%') {
+            if (i + 2 < url.len and std.ascii.isHex(url[i + 1]) and std.ascii.isHex(url[i + 2])) continue;
+        } else if (url_safe[c]) {
+            continue;
+        }
         if (i > start) try out.appendSlice(a, url[start..i]);
         if (c == '&') {
             try out.appendSlice(a, "&amp;");
@@ -2514,7 +2536,6 @@ fn appendUrl(out: *std.ArrayList(u8), a: std.mem.Allocator, url: []const u8) !vo
     if (start < url.len) try out.appendSlice(a, url[start..]);
 }
 
-// ───────────────────────────── plain text + summary ─────────────────────────────
 
 fn collapseSpaces(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -2558,7 +2579,9 @@ fn makeAutoSummaryHtml(allocator: std.mem.Allocator, plain: []const u8, max_len:
     } else {
         var cut = max_len;
         while (cut > 0 and (plain[cut] & 0xC0) == 0x80) : (cut -= 1) {}
-        while (cut > max_len / 2 and plain[cut] != ' ') : (cut -= 1) {}
+        var word_cut = cut;
+        while (word_cut > max_len / 2 and plain[word_cut] != ' ') : (word_cut -= 1) {}
+        if (word_cut > max_len / 2 and plain[word_cut] == ' ') cut = word_cut;
         try html.appendEscaped(&out, allocator, std.mem.trimEnd(u8, plain[0..cut], " \t"));
         try out.appendSlice(allocator, "...");
     }

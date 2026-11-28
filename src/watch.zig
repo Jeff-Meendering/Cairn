@@ -1,32 +1,15 @@
-//! Waits for source files to change.
-//!
-//! Each platform uses its native notification mechanism, so an idle dev server
-//! costs nothing and a save is noticed within milliseconds:
-//!
-//!   * Linux   – inotify, one watch per source directory
-//!   * macOS   – kqueue, one descriptor per source file and directory
-//!   * Windows – ReadDirectoryChangesW on the site directory (recursive)
-//!
-//! Whenever the native mechanism is unavailable (another OS, descriptor limits,
-//! an unusual filesystem) the watcher wakes up on a short timer instead. In
-//! every case the caller compares file stamps afterwards; that comparison, not
-//! the event, decides whether anything is rebuilt.
 const std = @import("std");
 const builtin = @import("builtin");
 const fsutil = @import("fsutil.zig");
 const paths = @import("paths.zig");
 
-/// Directories (relative to the site root) whose contents trigger a rebuild.
 pub const source_dirs = [_][]const u8{ "content", "layouts", "static", "data", "themes", "i18n" };
 
 const poll_interval_ms = 200;
-/// Even with native events, re-check occasionally: network and virtual filesystems drop them.
 const safety_interval_ms = 2000;
-/// Editors write in bursts (temp file, rename, chmod); wait for the burst to finish.
 const debounce_ms = 30;
 
 pub const Event = struct {
-    /// Files or directories may have appeared: call `watchTree` again.
     rescan: bool = false,
 };
 
@@ -40,7 +23,7 @@ const Impl = switch (builtin.os.tag) {
 pub const Watcher = struct {
     impl: Impl = .{},
 
-    /// The watcher must stay at a fixed address from the first `watchTree` call on.
+    /// Must stay at a fixed address from the first `watchTree` call on.
     pub fn init() Watcher {
         return .{};
     }
@@ -53,13 +36,10 @@ pub const Watcher = struct {
         return self.impl.active();
     }
 
-    /// (Re)register the site's sources. Safe to call repeatedly; this is also
-    /// how files and directories created later are picked up.
     pub fn watchTree(self: *Watcher, io: std.Io, site_root: []const u8) void {
         self.impl.watchTree(io, site_root);
     }
 
-    /// Block until the sources may have changed (or a safety interval passed).
     pub fn wait(self: *Watcher, io: std.Io) std.Io.Cancelable!Event {
         if (!self.impl.active()) {
             try io.sleep(.fromMilliseconds(poll_interval_ms), .awake);
@@ -69,17 +49,17 @@ pub const Watcher = struct {
     }
 };
 
-/// Calls `visit(ctx, path, is_dir)` for the site root and everything below the
-/// source directories. Paths are valid only during the call.
 fn walkSources(io: std.Io, site_root: []const u8, comptime want_files: bool, ctx: anytype, comptime visit: fn (@TypeOf(ctx), [:0]const u8, bool) void) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    visit(ctx, a.dupeZ(u8, site_root) catch return, true); // cairn.toml lives here
+    visit(ctx, a.dupeZ(u8, site_root) catch return, true);
     var root = fsutil.openDirPath(io, site_root, .{ .iterate = true }) catch return;
     defer root.close(io);
-    if (want_files) visit(ctx, std.fs.path.joinZ(a, &.{ site_root, "cairn.toml" }) catch return, false);
+    if (want_files) {
+        if (std.fs.path.joinZ(a, &.{ site_root, "cairn.toml" })) |cfg| visit(ctx, cfg, false) else |_| {}
+    }
 
     for (source_dirs) |name| {
         const top = std.fs.path.join(a, &.{ site_root, name }) catch continue;
@@ -97,10 +77,6 @@ fn walkSources(io: std.Io, site_root: []const u8, comptime want_files: bool, ctx
     }
 }
 
-// ---------------------------------------------------------------------------
-// Timer fallback
-// ---------------------------------------------------------------------------
-
 const Polling = struct {
     fn deinit(_: *Polling) void {}
     fn active(_: *const Polling) bool {
@@ -112,16 +88,11 @@ const Polling = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Linux: inotify
-// ---------------------------------------------------------------------------
-
 const Inotify = struct {
     fd: i32 = -1,
     failed: bool = false,
 
     const linux = std.os.linux;
-    const in_isdir: u32 = 0x40000000;
 
     fn deinit(self: *Inotify) void {
         if (self.fd >= 0) _ = linux.close(self.fd);
@@ -129,7 +100,7 @@ const Inotify = struct {
     }
 
     fn active(self: *const Inotify) bool {
-        return self.fd >= 0;
+        return self.fd >= 0 and !self.failed;
     }
 
     fn watchTree(self: *Inotify, io: std.Io, site_root: []const u8) void {
@@ -143,17 +114,30 @@ const Inotify = struct {
             self.fd = @intCast(rc);
         }
         walkSources(io, site_root, false, self, add);
+        if (self.failed) self.deinit();
     }
 
     fn add(self: *Inotify, path: [:0]const u8, _: bool) void {
-        const mask = linux.IN.CLOSE_WRITE | linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVE | linux.IN.DELETE_SELF;
-        _ = linux.inotify_add_watch(self.fd, path.ptr, mask);
+        if (self.failed) return;
+        const mask = linux.IN.MODIFY | linux.IN.CLOSE_WRITE | linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVE | linux.IN.DELETE_SELF;
+        const rc = linux.inotify_add_watch(self.fd, path.ptr, mask);
+        switch (linux.errno(rc)) {
+            .SUCCESS, .NOENT, .ACCES, .NOTDIR => {},
+            else => self.failed = true,
+        }
     }
 
     fn wait(self: *Inotify, io: std.Io) std.Io.Cancelable!Event {
         var fds = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
         const ready = linux.poll(&fds, 1, safety_interval_ms);
+        try io.checkCancel();
         if (linux.errno(ready) != .SUCCESS or ready == 0) return .{};
+        if (fds[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0) {
+            self.failed = true;
+            self.deinit();
+            return .{};
+        }
+        if (fds[0].revents & linux.POLL.IN == 0) return .{};
 
         try io.sleep(.fromMilliseconds(debounce_ms), .awake);
 
@@ -161,12 +145,16 @@ const Inotify = struct {
         var buffer: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
         while (true) {
             const n = linux.read(self.fd, &buffer, buffer.len);
-            if (linux.errno(n) != .SUCCESS or n == 0) break; // EAGAIN: queue drained
+            switch (linux.errno(n)) {
+                .INTR => continue,
+                .SUCCESS => if (n == 0) break,
+                else => break,
+            }
             var offset: usize = 0;
             while (offset + @sizeOf(linux.inotify_event) <= n) {
                 const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buffer[offset]));
                 if (ev.mask & linux.IN.Q_OVERFLOW != 0) event.rescan = true;
-                if (ev.mask & in_isdir != 0 and ev.mask & (linux.IN.CREATE | linux.IN.MOVED_TO) != 0) event.rescan = true;
+                if (ev.mask & linux.IN.ISDIR != 0 and ev.mask & (linux.IN.CREATE | linux.IN.MOVED_TO) != 0) event.rescan = true;
                 offset += @sizeOf(linux.inotify_event) + ev.len;
             }
         }
@@ -174,20 +162,14 @@ const Inotify = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// macOS: kqueue
-// ---------------------------------------------------------------------------
-
-/// kqueue reports changes per open descriptor, so every source file and
-/// directory gets one (opened event-only, which does not block unmounting).
-/// Sites with more files than the descriptor limit allows fall back to the timer.
 const Kqueue = struct {
     kq: c_int = -1,
     failed: bool = false,
     limit: usize = 0,
     by_path: std.StringHashMapUnmanaged(c_int) = .empty,
-    by_fd: std.AutoHashMapUnmanaged(c_int, []const u8) = .empty,
+    by_fd: std.AutoHashMapUnmanaged(c_int, Entry) = .empty,
 
+    const Entry = struct { path: []const u8, is_dir: bool };
     const c = std.c;
     const gpa = std.heap.smp_allocator;
     const evfilt_vnode: i16 = -4;
@@ -198,7 +180,7 @@ const Kqueue = struct {
     const note_extend: u32 = 0x04;
     const note_attrib: u32 = 0x08;
     const note_rename: u32 = 0x20;
-    /// Descriptors left for the rest of the program (sockets, builds).
+    const note_revoke: u32 = 0x40;
     const reserved_fds = 256;
 
     fn deinit(self: *Kqueue) void {
@@ -229,36 +211,43 @@ const Kqueue = struct {
                 self.failed = true;
                 return;
             }
-            // Raise the soft descriptor limit as far as the system allows.
             var lim: c.rlimit = undefined;
             if (c.getrlimit(.NOFILE, &lim) == 0) {
-                const wanted: @TypeOf(lim.cur) = @min(lim.max, 65536);
-                if (lim.cur < wanted) {
+                for ([_]u64{ 65536, 10240, 4096 }) |target| {
+                    const wanted: @TypeOf(lim.cur) = @min(lim.max, @as(@TypeOf(lim.cur), @intCast(target)));
+                    if (lim.cur >= wanted) break;
                     var raised = lim;
                     raised.cur = wanted;
-                    if (c.setrlimit(.NOFILE, &raised) == 0) lim = raised;
+                    if (c.setrlimit(.NOFILE, &raised) == 0) {
+                        lim = raised;
+                        break;
+                    }
                 }
                 const soft: usize = std.math.cast(usize, lim.cur) orelse 65536;
                 self.limit = if (soft > reserved_fds) soft - reserved_fds else 0;
+            } else {
+                self.failed = true;
+                self.deinit();
+                return;
             }
         }
         walkSources(io, site_root, true, self, add);
-        if (self.failed) self.closeAll();
+        if (self.failed) self.deinit();
     }
 
     fn add(self: *Kqueue, path: [:0]const u8, is_dir: bool) void {
         if (self.failed or self.by_path.contains(path)) return;
         if (self.by_path.count() >= self.limit) {
-            self.failed = true; // too many files for kqueue: use the timer instead
+            self.failed = true;
             return;
         }
-        const fd = c.open(path.ptr, .{ .EVTONLY = true });
+        const fd = c.open(path.ptr, .{ .EVTONLY = true, .CLOEXEC = true });
         if (fd < 0) return;
         const change = [_]c.Kevent{.{
             .ident = @intCast(fd),
             .filter = evfilt_vnode,
             .flags = ev_add | ev_clear,
-            .fflags = note_write | note_extend | note_attrib | note_delete | note_rename,
+            .fflags = note_write | note_extend | note_attrib | note_delete | note_rename | note_revoke,
             .data = 0,
             .udata = @intFromBool(is_dir),
         }};
@@ -276,22 +265,49 @@ const Kqueue = struct {
             _ = c.close(fd);
             return;
         };
-        self.by_fd.put(gpa, fd, owned) catch {};
+        self.by_fd.put(gpa, fd, .{ .path = owned, .is_dir = is_dir }) catch {
+            _ = self.by_path.remove(owned);
+            gpa.free(owned);
+            _ = c.close(fd);
+        };
     }
 
     fn forget(self: *Kqueue, fd: c_int) void {
-        const path = self.by_fd.get(fd) orelse return;
+        const entry = self.by_fd.get(fd) orelse return;
         _ = self.by_fd.remove(fd);
-        _ = self.by_path.remove(path);
-        gpa.free(path);
+        _ = self.by_path.remove(entry.path);
         _ = c.close(fd);
+
+        if (entry.is_dir) {
+            var stale: std.ArrayList(c_int) = .empty;
+            defer stale.deinit(gpa);
+            var it = self.by_fd.iterator();
+            while (it.next()) |kv| {
+                const p = kv.value_ptr.path;
+                if (p.len > entry.path.len and std.mem.startsWith(u8, p, entry.path) and p[entry.path.len] == '/') {
+                    stale.append(gpa, kv.key_ptr.*) catch break;
+                }
+            }
+            for (stale.items) |child_fd| {
+                if (self.by_fd.fetchRemove(child_fd)) |removed| {
+                    _ = self.by_path.remove(removed.value.path);
+                    gpa.free(removed.value.path);
+                    _ = c.close(child_fd);
+                }
+            }
+        }
+        gpa.free(entry.path);
     }
 
     fn wait(self: *Kqueue, io: std.Io) std.Io.Cancelable!Event {
         var events: [64]c.Kevent = undefined;
         var none: [1]c.Kevent = undefined;
-        const first_timeout = c.timespec{ .sec = safety_interval_ms / 1000, .nsec = 0 };
+        const first_timeout = c.timespec{
+            .sec = safety_interval_ms / 1000,
+            .nsec = (safety_interval_ms % 1000) * std.time.ns_per_ms,
+        };
         var n = c.kevent(self.kq, &none, 0, &events, events.len, &first_timeout);
+        try io.checkCancel();
         if (n <= 0) return .{};
 
         try io.sleep(.fromMilliseconds(debounce_ms), .awake);
@@ -300,9 +316,7 @@ const Kqueue = struct {
         const no_wait = c.timespec{ .sec = 0, .nsec = 0 };
         while (n > 0) {
             for (events[0..@intCast(n)]) |ev| {
-                const gone = ev.fflags & (note_delete | note_rename) != 0;
-                // A directory changed (entries added or removed), or a file was replaced
-                // by a new one (how most editors save): look for paths not yet watched.
+                const gone = ev.fflags & (note_delete | note_rename | note_revoke) != 0;
                 if (gone or ev.udata == 1) event.rescan = true;
                 if (gone) self.forget(@intCast(ev.ident));
             }
@@ -312,18 +326,12 @@ const Kqueue = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Windows: ReadDirectoryChangesW
-// ---------------------------------------------------------------------------
-
-/// One recursive watch on the site directory, read with overlapped I/O so that
-/// nothing is missed between calls and the wait can time out. Changes outside
-/// the source directories (the build output, mostly) are ignored.
 const Windows = struct {
     dir: ?HANDLE = null,
-    signal: ?HANDLE = null,
+    io_event: ?HANDLE = null,
     overlapped: OVERLAPPED = std.mem.zeroes(OVERLAPPED),
     buffer: [32 * 1024]u8 align(4) = undefined,
+    pending: bool = false,
     failed: bool = false,
 
     const HANDLE = *anyopaque;
@@ -336,7 +344,7 @@ const Windows = struct {
     };
     const invalid_handle: usize = std.math.maxInt(usize);
     const wait_object_0: u32 = 0;
-    const notify_filter: u32 = 0x1 | 0x2 | 0x8 | 0x10; // file name, dir name, size, last write
+    const notify_filter: u32 = 0x1 | 0x2 | 0x8 | 0x10;
 
     extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?HANDLE) callconv(.winapi) ?HANDLE;
     extern "kernel32" fn CreateEventW(security: ?*anyopaque, manual_reset: c_int, initial_state: c_int, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
@@ -344,17 +352,22 @@ const Windows = struct {
     extern "kernel32" fn GetOverlappedResult(file: HANDLE, overlapped: *OVERLAPPED, transferred: *u32, wait: c_int) callconv(.winapi) c_int;
     extern "kernel32" fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) callconv(.winapi) u32;
     extern "kernel32" fn ResetEvent(handle: HANDLE) callconv(.winapi) c_int;
-    extern "kernel32" fn CancelIo(handle: HANDLE) callconv(.winapi) c_int;
+    extern "kernel32" fn CancelIoEx(file: HANDLE, overlapped: ?*OVERLAPPED) callconv(.winapi) c_int;
     extern "kernel32" fn CloseHandle(handle: HANDLE) callconv(.winapi) c_int;
 
     fn deinit(self: *Windows) void {
         if (self.dir) |dir| {
-            _ = CancelIo(dir);
+            if (self.pending) {
+                _ = CancelIoEx(dir, &self.overlapped);
+                var unused: u32 = 0;
+                _ = GetOverlappedResult(dir, &self.overlapped, &unused, 1);
+                self.pending = false;
+            }
             _ = CloseHandle(dir);
         }
-        if (self.signal) |signal| _ = CloseHandle(signal);
+        if (self.io_event) |ev| _ = CloseHandle(ev);
         self.dir = null;
-        self.signal = null;
+        self.io_event = null;
     }
 
     fn active(self: *const Windows) bool {
@@ -362,7 +375,6 @@ const Windows = struct {
     }
 
     fn watchTree(self: *Windows, _: std.Io, site_root: []const u8) void {
-        // The watch is recursive, so there is nothing to add after the first call.
         if (self.failed or self.dir != null) return;
         const wide = std.unicode.wtf8ToWtf16LeAllocZ(std.heap.smp_allocator, site_root) catch {
             self.failed = true;
@@ -370,44 +382,55 @@ const Windows = struct {
         };
         defer std.heap.smp_allocator.free(wide);
 
-        // FILE_LIST_DIRECTORY; share read/write/delete; OPEN_EXISTING; BACKUP_SEMANTICS | OVERLAPPED
         const dir = CreateFileW(wide.ptr, 0x0001, 0x1 | 0x2 | 0x4, null, 3, 0x02000000 | 0x40000000, null);
         if (dir == null or @intFromPtr(dir.?) == invalid_handle) {
             self.failed = true;
             return;
         }
         self.dir = dir;
-        self.signal = CreateEventW(null, 1, 0, null);
-        if (self.signal == null) {
+        self.io_event = CreateEventW(null, 1, 0, null);
+        if (self.io_event == null) {
             self.failed = true;
+            self.deinit();
             return;
         }
-        self.listen();
+        self.startRead();
     }
 
-    /// Start (or restart) the asynchronous read. The kernel keeps recording
-    /// changes for this handle between reads.
-    fn listen(self: *Windows) void {
-        _ = ResetEvent(self.signal.?);
+    fn startRead(self: *Windows) void {
+        _ = ResetEvent(self.io_event.?);
         self.overlapped = std.mem.zeroes(OVERLAPPED);
-        self.overlapped.hEvent = self.signal;
+        self.overlapped.hEvent = self.io_event;
         if (ReadDirectoryChangesW(self.dir.?, &self.buffer, self.buffer.len, 1, notify_filter, null, &self.overlapped, null) == 0) {
+            self.pending = false;
             self.failed = true;
+        } else {
+            self.pending = true;
         }
     }
 
     fn wait(self: *Windows, io: std.Io) std.Io.Cancelable!Event {
-        if (WaitForSingleObject(self.signal.?, safety_interval_ms) != wait_object_0) return .{}; // timeout
-        var bytes: u32 = 0;
-        const ok = GetOverlappedResult(self.dir.?, &self.overlapped, &bytes, 0) != 0;
-        // Zero bytes means the buffer overflowed: something changed, we just do not know what.
-        const relevant = !ok or bytes == 0 or touchesSources(self.buffer[0..bytes]);
-        self.listen();
-        if (relevant) try io.sleep(.fromMilliseconds(debounce_ms), .awake);
-        return .{};
+        while (true) {
+            if (WaitForSingleObject(self.io_event.?, safety_interval_ms) != wait_object_0) {
+                try io.checkCancel();
+                return .{};
+            }
+            try io.checkCancel();
+            self.pending = false;
+            var bytes: u32 = 0;
+            const ok = GetOverlappedResult(self.dir.?, &self.overlapped, &bytes, 0) != 0;
+            // Zero bytes means the kernel buffer overflowed.
+            const relevant = !ok or bytes == 0 or touchesSources(self.buffer[0..bytes]);
+            if (relevant) {
+                try io.sleep(.fromMilliseconds(debounce_ms), .awake);
+                self.startRead();
+                return .{};
+            }
+            self.startRead();
+            if (self.failed) return .{};
+        }
     }
 
-    /// True when any reported path is `cairn.toml` or lies in a source directory.
     fn touchesSources(records: []const u8) bool {
         var offset: usize = 0;
         while (offset + 12 <= records.len) {
@@ -421,7 +444,6 @@ const Windows = struct {
         return false;
     }
 
-    /// `name` is UTF-16LE, relative to the site root.
     fn isSourcePath(name: []const u8) bool {
         var first: [16]u8 = undefined;
         var len: usize = 0;
@@ -455,12 +477,9 @@ test "watcher reports changes made inside a watched tree" {
     var watcher = Watcher.init();
     defer watcher.deinit();
     watcher.watchTree(io, root);
-    // macOS and Windows always provide their notification API, so falling back there is a bug.
-    // On Linux inotify can legitimately be unavailable (instance limits in containers).
     if (builtin.os.tag == .macos or builtin.os.tag == .windows) try std.testing.expect(watcher.isEventDriven());
     if (!watcher.isEventDriven()) return;
 
-    // A change that happened after registration must wake the watcher well before the safety interval.
     const start = std.Io.Clock.awake.now(io);
     try tmp.dir.writeFile(io, .{ .sub_path = "content/blog/post.md", .data = "hello again" });
     try tmp.dir.createDirPath(io, "content/new-section");
@@ -469,7 +488,6 @@ test "watcher reports changes made inside a watched tree" {
     const elapsed_ms = @divFloor(std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
     try std.testing.expect(elapsed_ms < safety_interval_ms - 200);
 
-    // After a rescan the new directory is covered too (Windows watches recursively from the start).
     if (event.rescan) watcher.watchTree(io, root);
     try tmp.dir.writeFile(io, .{ .sub_path = "content/new-section/page.md", .data = "edited" });
     const again_start = std.Io.Clock.awake.now(io);

@@ -1,8 +1,3 @@
-//! JPEG: baseline and progressive Huffman decoder (8-bit; gray, YCbCr or RGB;
-//! any integral chroma subsampling; restart intervals; optional 1/2, 1/4, 1/8
-//! DCT-domain downscaling) and a baseline 4:2:0 encoder. The IDCT, the
-//! "fancy" chroma upsampling and the colour conversion follow libjpeg's
-//! integer arithmetic so decoded pixels agree with it to within rounding.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const image = @import("image.zig");
@@ -16,8 +11,6 @@ const zigzag = [64]u8{
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 };
 
-/// A progressive file needs about ten scans; this bounds the work a hostile
-/// file can demand per input byte.
 const max_scans = 256;
 
 fn be16(b: []const u8, at: usize) u32 {
@@ -28,12 +21,8 @@ fn clamp8(v: i32) u8 {
     return @intCast(std.math.clamp(v, 0, 255));
 }
 
-// ───────────────────────────── markers ─────────────────────────────
-
 const Segment = struct { marker: u8, data: []const u8 };
 
-/// Iterates marker segments. Standalone markers (SOI, EOI, RSTn, TEM) yield
-/// empty data; a truncated segment ends the iteration.
 const Walker = struct {
     bytes: []const u8,
     pos: usize,
@@ -63,7 +52,6 @@ fn isSof(marker: u8) bool {
 
 pub const Header = struct { width: u32, height: u32, orientation: u8 };
 
-/// Stored (unrotated) frame size plus the EXIF orientation (1 when absent).
 pub fn probe(bytes: []const u8) ?Header {
     if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) return null;
     var w: Walker = .{ .bytes = bytes, .pos = 2 };
@@ -107,16 +95,11 @@ fn exifOrientation(seg: []const u8) ?u8 {
     return null;
 }
 
-// ───────────────────────────── entropy decoding ─────────────────────────────
-
 const fast_bits = 9;
 
 const Huffman = struct {
-    /// `(length << 8) | symbol` for codes of up to `fast_bits` bits, else 0.
     fast: [1 << fast_bits]u16 = @splat(0),
-    /// Largest code of each length, -1 when the length is unused.
     maxcode: [17]i32 = @splat(-1),
-    /// `vals` index of a code is `code + valoff[length]`.
     valoff: [17]i32 = @splat(0),
     vals: [256]u8 = @splat(0),
     defined: bool = false,
@@ -128,7 +111,7 @@ const Huffman = struct {
         var k: u32 = 0;
         for (1..17) |len| {
             const n: u32 = counts[len - 1];
-            if (code + n > @as(u32, 1) << @intCast(len)) return error.InvalidImage; // oversubscribed
+            if (code + n > @as(u32, 1) << @intCast(len)) return error.InvalidImage;
             h.valoff[len] = @as(i32, @intCast(k)) - @as(i32, @intCast(code));
             if (len <= fast_bits) {
                 const span = @as(u32, 1) << @intCast(fast_bits - len);
@@ -143,9 +126,6 @@ const Huffman = struct {
     }
 };
 
-/// MSB-first bit reader over entropy-coded data. It stops at the first
-/// marker; reading past that point yields zero bits and drives `count`
-/// negative, which callers treat as a truncated stream.
 const Bits = struct {
     data: []const u8,
     pos: usize,
@@ -160,7 +140,6 @@ const Bits = struct {
         if (b.count < 0) return;
         if (b.data.len - b.pos >= 4) {
             const w = std.mem.readInt(u32, b.data[b.pos..][0..4], .big);
-            // No 0xFF among the four bytes: take them all at once.
             if ((~w -% 0x01010101) & w & 0x80808080 == 0) {
                 b.acc |= @as(u64, w) << @intCast(32 - b.count);
                 b.count += 32;
@@ -178,7 +157,7 @@ const Bits = struct {
                     b.pos += 1;
                     continue;
                 }
-                if (next != 0) return; // a marker ends the entropy-coded segment
+                if (next != 0) return;
                 b.pos += 2;
             } else b.pos += 1;
             b.acc |= @as(u64, byte) << @intCast(56 - b.count);
@@ -186,7 +165,6 @@ const Bits = struct {
         }
     }
 
-    /// Next Huffman symbol. Leaves at least 16 readable bits behind it.
     inline fn sym(b: *Bits, h: *const Huffman) Error!u8 {
         b.fill();
         const e = h.fast[@intCast(b.acc >> (64 - fast_bits))];
@@ -214,7 +192,6 @@ const Bits = struct {
         b.count -= @intCast(n);
     }
 
-    /// `n` raw bits, 1 <= n <= 16.
     inline fn get(b: *Bits, n: u32) u32 {
         const v: u32 = @intCast(b.acc >> @intCast(64 - n));
         b.skip(n);
@@ -227,15 +204,11 @@ const Bits = struct {
     }
 };
 
-/// Sign-extends an `s`-bit magnitude-coded value (JPEG F.2.2.1).
 inline fn extend(v: u32, s: u32) i32 {
     const half = @as(u32, 1) << @intCast(s - 1);
     return if (v < half) @as(i32, @intCast(v)) - @as(i32, @intCast(half * 2 - 1)) else @intCast(v);
 }
 
-// ───────────────────────────── inverse DCT ─────────────────────────────
-
-// 13-bit fixed-point constants shared by the forward and inverse transforms.
 const f0_298 = 2446;
 const f0_390 = 3196;
 const f0_541 = 4433;
@@ -250,8 +223,6 @@ const f2_053 = 16819;
 const f2_562 = 20995;
 const f3_072 = 25172;
 
-/// One 8-point inverse DCT (libjpeg "islow"), outputs scaled by 2^13.
-/// Wrapping arithmetic: hostile coefficients must not trap.
 inline fn idct1d(v: [8]i32) [8]i32 {
     const z1 = (v[2] +% v[6]) *% f0_541;
     const t2 = z1 +% v[6] *% -f1_847;
@@ -275,7 +246,6 @@ inline fn idct1d(v: [8]i32) [8]i32 {
     return .{ e0 +% o3, e1 +% o2, e2 +% o1, e3 +% o0, e3 -% o0, e2 -% o1, e1 -% o2, e0 -% o3 };
 }
 
-/// 4-point inverse DCT of the four lowest frequencies: the block at half size.
 inline fn idct1d4(v: [4]i32) [4]i32 {
     const e0 = (v[0] +% v[2]) *% 8192;
     const e1 = (v[0] -% v[2]) *% 8192;
@@ -293,9 +263,6 @@ inline fn idctN(comptime n: usize, v: [n]i32) [n]i32 {
     };
 }
 
-/// Separable inverse DCT producing a `bw` x `bh` block (each 8, 4, 2 or 1)
-/// from the lowest `bw` x `bh` frequencies: full size is libjpeg's "islow",
-/// smaller sizes reconstruct the block already downscaled.
 fn idct(comptime bw: usize, comptime bh: usize, in: *const [64]i32, out: [*]u8, stride: usize) void {
     var ws: [bh][bw]i32 = undefined;
     for (0..bw) |c| {
@@ -314,8 +281,6 @@ fn idct(comptime bw: usize, comptime bh: usize, in: *const [64]i32, out: [*]u8, 
     }
 }
 
-// ───────────────────────────── decoder ─────────────────────────────
-
 const Component = struct {
     id: u8 = 0,
     h: u8 = 1,
@@ -324,19 +289,14 @@ const Component = struct {
     td: u8 = 0,
     ta: u8 = 0,
     pred: i32 = 0,
-    /// Block grid padded to whole MCUs, and the part of it covering the image
-    /// (which is what a non-interleaved scan codes).
     blocks_w: usize = 0,
     blocks_h: usize = 0,
     real_bw: usize = 0,
     real_bh: usize = 0,
-    /// IDCT output size for one block (each 8, 4, 2 or 1) and the upsampling
-    /// factors still needed to reach the output resolution.
     bw: usize = 8,
     bh: usize = 8,
     uh: usize = 1,
     uv: usize = 1,
-    /// Meaningful samples in `plane`; anything beyond is MCU padding.
     cw: usize = 0,
     ch: usize = 0,
     stride: usize = 0,
@@ -348,13 +308,13 @@ const ScanKind = enum { baseline, dc_first, dc_refine, ac_first, ac_refine };
 
 pub const Decoded = struct { image: Image, orientation: u8 };
 
-/// Decodes to gray or RGB in the stored orientation; the caller applies
-/// `orientation`. `max_denom` (1, 2, 4 or 8; other values round down) allows
-/// the image to be decoded at 1/max_denom of its size straight from the DCT
-/// coefficients, which is far cheaper than decoding and then shrinking.
 pub fn decode(gpa: Allocator, bytes: []const u8, max_denom: u8) Error!Decoded {
     if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) return error.InvalidImage;
-    var d: Decoder = .{ .gpa = gpa, .walker = .{ .bytes = bytes, .pos = 2 }, .denom = if (max_denom >= 8) 8 else if (max_denom >= 4) 4 else if (max_denom >= 2) 2 else 1 };
+    var d: Decoder = .{
+        .gpa = gpa,
+        .walker = .{ .bytes = bytes, .pos = 2 },
+        .denom = if (max_denom >= 8) 8 else if (max_denom >= 4) 4 else if (max_denom >= 2) 2 else 1,
+    };
     defer for (&d.comps) |*c| {
         gpa.free(c.plane);
         gpa.free(c.coefs);
@@ -377,10 +337,8 @@ pub fn decode(gpa: Allocator, bytes: []const u8, max_denom: u8) Error!Decoded {
         0xEE => if (seg.data.len >= 12 and std.mem.startsWith(u8, seg.data, "Adobe")) {
             d.adobe_transform = seg.data[11];
         },
-        else => if (isSof(seg.marker)) return error.Unsupported, // lossless, differential or arithmetic
+        else => if (isSof(seg.marker)) return error.Unsupported,
     };
-    // No end-of-image marker means the file was cut short, even if every scan
-    // seen so far decoded.
     if (!ended or d.scans == 0) return error.InvalidImage;
     return .{ .image = try d.finish(), .orientation = d.orientation };
 }
@@ -398,7 +356,6 @@ const Decoder = struct {
     comps: [3]Component = @splat(.{}),
     mcus_x: usize = 0,
     mcus_y: usize = 0,
-    /// Quantisation tables in natural (row-major) order.
     qt: [4][64]u16 = @splat(@splat(0)),
     qt_defined: [4]bool = @splat(false),
     huff: [2][4]Huffman = @splat(@splat(.{})),
@@ -415,12 +372,12 @@ const Decoder = struct {
 
     fn frame(d: *Decoder, seg: []const u8, progressive: bool) Error!void {
         if (d.ncomp != 0 or seg.len < 6) return error.InvalidImage;
-        if (seg[0] != 8) return error.Unsupported; // 12-bit samples
+        if (seg[0] != 8) return error.Unsupported;
         d.height = be16(seg, 1);
         d.width = be16(seg, 3);
         try image.checkDims(d.width, d.height);
         const n: usize = seg[5];
-        if (n != 1 and n != 3) return error.Unsupported; // CMYK / YCCK and other oddities
+        if (n != 1 and n != 3) return error.Unsupported;
         if (seg.len < 6 + 3 * n) return error.InvalidImage;
         var hmax: usize = 1;
         var vmax: usize = 1;
@@ -428,7 +385,6 @@ const Decoder = struct {
             const hv = seg[7 + 3 * i];
             c.* = .{ .id = seg[6 + 3 * i], .h = hv >> 4, .v = hv & 15, .tq = seg[8 + 3 * i] };
             if (n == 1) {
-                // Sampling factors mean nothing for a single component.
                 c.h = 1;
                 c.v = 1;
             }
@@ -443,11 +399,9 @@ const Decoder = struct {
         const base = 8 / d.denom;
         var total_blocks: usize = 0;
         for (d.comps[0..n]) |*c| {
-            if (hmax % c.h != 0 or vmax % c.v != 0) return error.Unsupported; // fractional subsampling
+            if (hmax % c.h != 0 or vmax % c.v != 0) return error.Unsupported;
             const rh = hmax / c.h;
             const rv = vmax / c.v;
-            // When downscaling, a subsampled component gets a larger IDCT in
-            // that direction instead of being shrunk and then upsampled again.
             c.bw = if (rh == 3) base else @min(8, base * rh);
             c.bh = if (rv == 3) base else @min(8, base * rv);
             c.uh = base * rh / c.bw;
@@ -461,9 +415,8 @@ const Decoder = struct {
             c.stride = c.blocks_w * c.bw;
             total_blocks += c.blocks_w * c.blocks_h;
         }
-        // Every block costs at least one bit of entropy-coded data, so a small
-        // file cannot make us allocate for a huge frame.
-        if (total_blocks > d.walker.bytes.len * 8) return error.InvalidImage;
+        // Every block needs at least one bit of entropy data.
+        if (total_blocks / 8 > d.walker.bytes.len) return error.InvalidImage;
         for (d.comps[0..n]) |*c| {
             if (progressive) {
                 c.coefs = try d.gpa.alloc(i16, c.blocks_w * c.blocks_h * 64);
@@ -526,6 +479,7 @@ const Decoder = struct {
             const ah = seg[3 + 2 * n] >> 4;
             const al = seg[3 + 2 * n] & 15;
             if (d.ss > d.se or d.se > 63 or ah > 13 or al > 13) return error.InvalidImage;
+            if (ah != 0 and ah != al + 1) return error.InvalidImage;
             if (d.ss == 0 and d.se != 0) return error.InvalidImage;
             if (d.ss != 0 and n != 1) return error.InvalidImage;
             d.al = @intCast(al);
@@ -559,12 +513,11 @@ const Decoder = struct {
                 const c = &d.comps[ci];
                 for (0..c.v) |by| for (0..c.h) |bx| try d.block(kind, c, mx * c.h + bx, my * c.v + by);
             }
-            if (d.bits.count < 0) return error.InvalidImage; // ran off the end of the data
+            if (d.bits.count < 0) return error.InvalidImage;
         };
         d.walker.pos = d.bits.pos;
     }
 
-    /// Byte-aligns, consumes the expected RSTn marker and resets predictions.
     fn restart(d: *Decoder, order: []const usize) Error!void {
         const data = d.bits.data;
         var p = d.bits.pos;
@@ -593,8 +546,6 @@ const Decoder = struct {
         }
     }
 
-    /// Decodes one sequential block and writes its pixels straight into the
-    /// component plane; baseline needs no coefficient storage.
     fn baselineBlock(d: *Decoder, c: *Component, bx: usize, by: usize) Error!void {
         const b = &d.bits;
         const q = &d.qt[c.tq];
@@ -645,7 +596,7 @@ const Decoder = struct {
                 k += 16;
             } else {
                 k += r;
-                if (k > 63) return error.InvalidImage;
+                if (k > d.se) return error.InvalidImage;
                 coef[zigzag[k]] = @truncate(extend(b.get(s), s) << d.al);
                 k += 1;
             }
@@ -671,7 +622,6 @@ const Decoder = struct {
                     if (r != 0) d.eobrun += b.get(@intCast(r));
                     break;
                 }
-                // Skip `r` still-zero coefficients, refining the nonzero ones passed on the way.
                 while (k <= d.se) : (k += 1) {
                     const p = &coef[zigzag[k]];
                     if (p.* != 0) {
@@ -697,7 +647,6 @@ const Decoder = struct {
         if (b.bit() and (p.* & p1) == 0) p.* +%= if (p.* >= 0) p1 else m1;
     }
 
-    /// Inverse-transforms one dequantised block into its place in the plane.
     inline fn emit(c: *const Component, blk: *const [64]i32, bx: usize, by: usize, dc_only: bool) void {
         const out = c.plane[by * c.bh * c.stride + bx * c.bw ..];
         if (dc_only) {
@@ -709,7 +658,6 @@ const Decoder = struct {
         }
     }
 
-    /// Runs the IDCT for progressive files, then upsamples and colour-converts.
     fn finish(d: *Decoder) Error!Image {
         if (d.progressive) for (d.comps[0..d.ncomp]) |*c| {
             const q = &d.qt[c.tq];
@@ -750,8 +698,6 @@ const Decoder = struct {
     }
 };
 
-/// One output row of an upsampled component: libjpeg's triangle ("fancy")
-/// filters for 2x factors, sample replication for anything else.
 fn upsampleRow(c: *const Component, y: usize, out: []u8) void {
     const ny = @min(y / c.uv, c.ch - 1);
     const near = c.plane[ny * c.stride ..][0..c.cw];
@@ -771,7 +717,6 @@ fn upsampleRow(c: *const Component, y: usize, out: []u8) void {
         }
         return;
     }
-    // Vertical 2x: blend with the row above (even output rows) or below (odd).
     const fy = if (y & 1 == 0) ny -| 1 else @min(ny + 1, c.ch - 1);
     const far = c.plane[fy * c.stride ..][0..c.cw];
     if (c.uh == 1) {
@@ -803,8 +748,6 @@ fn yccToRgb(dst: []u8, y_row: []const u8, cb_row: []const u8, cr_row: []const u8
     }
 }
 
-// ───────────────────────────── encoder ─────────────────────────────
-
 const std_luma_q = [64]u8{
     16, 11, 10, 16, 24,  40,  51,  61,  12, 12, 14, 19, 26,  58,  60,  55,
     14, 13, 16, 24, 40,  57,  69,  56,  14, 17, 22, 29, 51,  87,  80,  62,
@@ -818,7 +761,6 @@ const std_chroma_q = [64]u8{
     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
 };
 
-// The standard Huffman tables of JPEG Annex K.3.
 const dc_vals = [12]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 const dc_luma_bits = [16]u8{ 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 };
 const dc_chroma_bits = [16]u8{ 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0 };
@@ -871,8 +813,6 @@ const dc_chroma_codes = buildCodes(dc_chroma_bits, &dc_vals);
 const ac_luma_codes = buildCodes(ac_luma_bits, &ac_luma_vals);
 const ac_chroma_codes = buildCodes(ac_chroma_bits, &ac_chroma_vals);
 
-/// One forward 8-point DCT (libjpeg "islow"): the two even outputs unscaled
-/// in slots 0 and 4, the rest scaled by 2^13.
 inline fn fdct1d(d: [8]i32) [8]i32 {
     const t0 = d[0] + d[7];
     const t7 = d[0] - d[7];
@@ -898,7 +838,6 @@ inline fn fdct1d(d: [8]i32) [8]i32 {
     };
 }
 
-/// In-place 8x8 forward DCT; the result is scaled up by 8.
 fn fdct(blk: *[64]i32) void {
     for (0..8) |r| {
         const row = blk[r * 8 ..][0..8];
@@ -916,7 +855,6 @@ const BitWriter = struct {
     acc: u64 = 0,
     n: u32 = 0,
 
-    /// Appends up to 32 bits. The caller has reserved output capacity.
     inline fn put(w: *BitWriter, code: u32, size: u32) void {
         w.acc = (w.acc << @intCast(size)) | code;
         w.n += size;
@@ -931,7 +869,6 @@ const BitWriter = struct {
 
 const Channel = struct { plane: []const u8, stride: usize, recip: [64]f32, dc: *const Codes, ac: *const Codes, pred: i32 = 0 };
 
-/// Transforms, quantises and entropy-codes the 8x8 block at (x0, y0).
 fn encodeBlock(w: *BitWriter, ch: *Channel, x0: usize, y0: usize) void {
     var blk: [64]i32 = undefined;
     for (0..8) |r| {
@@ -960,7 +897,6 @@ fn encodeBlock(w: *BitWriter, ch: *Channel, x0: usize, y0: usize) void {
     if (run > 0) w.put(ch.ac.code[0], ch.ac.size[0]);
 }
 
-/// Emits the Huffman code for `prefix | bit_length(v)` followed by v's bits.
 inline fn putValue(w: *BitWriter, codes: *const Codes, prefix: u32, v: i32) void {
     const nbits: u32 = 32 - @clz(@abs(v));
     const symbol = prefix | nbits;
@@ -983,14 +919,12 @@ fn putSegment(out: *std.ArrayList(u8), gpa: Allocator, marker: u8, parts: []cons
     for (parts) |p| try out.appendSlice(gpa, p);
 }
 
-/// Baseline JPEG: one channel stays grayscale, colour becomes YCbCr 4:2:0 and
-/// alpha is flattened onto white. When `icc_from` is a JPEG, its ICC profile
-/// is carried over so wide-gamut photos keep their colours.
 pub fn encode(gpa: Allocator, img: Image, quality: u8, icc_from: ?[]const u8) Error![]u8 {
+    try image.checkDims(img.width, img.height);
     const w: usize = img.width;
     const h: usize = img.height;
     const nch: usize = img.channels;
-    if (w == 0 or h == 0 or w > 65535 or h > 65535 or (nch != 1 and nch != 3 and nch != 4) or img.pixels.len < w * h * nch) return error.InvalidImage;
+    if ((nch != 1 and nch != 3 and nch != 4) or img.pixels.len < w * h * nch) return error.InvalidImage;
     const color = nch != 1;
     const mcu: usize = if (color) 16 else 8;
     const pw = std.mem.alignForward(usize, w, mcu);
@@ -1004,8 +938,6 @@ pub fn encode(gpa: Allocator, img: Image, quality: u8, icc_from: ?[]const u8) Er
     const sums = try gpa.alloc(u16, if (color) pw else 0);
     defer gpa.free(sums);
 
-    // Colour conversion with edge replication out to whole MCUs; chroma is
-    // box-averaged over each 2x2 block.
     for (0..ph) |y| {
         const src = img.pixels[@min(y, h - 1) * w * nch ..][0 .. w * nch];
         const y_row = planes[y * pw ..][0..pw];
@@ -1053,13 +985,13 @@ pub fn encode(gpa: Allocator, img: Image, quality: u8, icc_from: ?[]const u8) Er
     try out.ensureTotalCapacity(gpa, 1024 + w * h / 4);
     try out.appendSlice(gpa, &.{ 0xFF, 0xD8 });
     try putSegment(&out, gpa, 0xE0, &.{"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"});
-    if (icc_from) |source| {
-        var walker: Walker = .{ .bytes = source, .pos = @min(2, source.len) };
+    if (icc_from) |source| if (source.len >= 2 and source[0] == 0xFF and source[1] == 0xD8) {
+        var walker: Walker = .{ .bytes = source, .pos = 2 };
         while (walker.next()) |seg| {
             if (seg.marker == 0xDA or seg.marker == 0xD9) break;
             if (seg.marker == 0xE2 and std.mem.startsWith(u8, seg.data, "ICC_PROFILE\x00")) try putSegment(&out, gpa, 0xE2, &.{seg.data});
         }
-    }
+    };
     const tables = [2][64]u8{ scaledQuant(std_luma_q, quality), scaledQuant(std_chroma_q, quality) };
     var channels: [3]Channel = undefined;
     for (0..if (color) 3 else 1) |i| {
@@ -1095,7 +1027,6 @@ pub fn encode(gpa: Allocator, img: Image, quality: u8, icc_from: ?[]const u8) Er
     while (my < ph) : (my += mcu) {
         var mx: usize = 0;
         while (mx < pw) : (mx += mcu) {
-            // Worst case is under 32 bits per coefficient, doubled by byte stuffing.
             try out.ensureUnusedCapacity(gpa, 6 * 64 * 8 + 16);
             if (color) {
                 inline for (.{ 0, 8 }) |dy| inline for (.{ 0, 8 }) |dx| encodeBlock(&bw, &channels[0], mx + dx, my + dy);
@@ -1104,7 +1035,8 @@ pub fn encode(gpa: Allocator, img: Image, quality: u8, icc_from: ?[]const u8) Er
             } else encodeBlock(&bw, &channels[0], mx, my);
         }
     }
-    bw.put(0x7F, 7); // pad the final byte with one bits
+    try out.ensureUnusedCapacity(gpa, 16);
+    bw.put(0x7F, 7);
     try out.appendSlice(gpa, &.{ 0xFF, 0xD9 });
     return out.toOwnedSlice(gpa);
 }

@@ -1,7 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
-/// Marker file written into every directory Cairn generates. `cairn clean`
-/// refuses to delete a directory that does not contain it.
+/// Marker written into generated output dirs (checked by `cairn clean`).
 pub const output_marker = ".cairn-output";
 
 pub fn openDirPath(io: std.Io, path: []const u8, options: std.Io.Dir.OpenOptions) !std.Io.Dir {
@@ -10,19 +10,12 @@ pub fn openDirPath(io: std.Io, path: []const u8, options: std.Io.Dir.OpenOptions
 }
 
 pub fn readFileAlloc(dir: std.Io.Dir, io: std.Io, path: []const u8, allocator: std.mem.Allocator, max_bytes: usize) ![]u8 {
-    var file = try dir.openFile(io, path, .{ .allow_directory = false });
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.size > max_bytes) return error.FileTooBig;
-    const len: usize = @intCast(stat.size);
-    var reader = file.reader(io, &.{});
-    return reader.interface.readAlloc(allocator, len) catch |err| switch (err) {
-        error.ReadFailed => return reader.err.?,
+    return dir.readFileAlloc(io, path, allocator, .limited(max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => return error.FileTooBig,
         else => |e| return e,
     };
 }
 
-/// Create (if needed) and open an output directory, stamping it with the marker file.
 pub fn prepareOutputDir(io: std.Io, path: []const u8) !std.Io.Dir {
     if (path.len == 0) return error.BadPathName;
     try std.Io.Dir.cwd().createDirPath(io, path);
@@ -34,8 +27,6 @@ pub fn prepareOutputDir(io: std.Io, path: []const u8) !std.Io.Dir {
     return dir;
 }
 
-/// Write a file, creating parent directories only when the first attempt
-/// fails (the common case is that they already exist).
 pub fn writeFileCreatingParents(dir: std.Io.Dir, io: std.Io, path: []const u8, bytes: []const u8) !void {
     dir.writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| switch (err) {
         error.FileNotFound => {
@@ -47,7 +38,6 @@ pub fn writeFileCreatingParents(dir: std.Io.Dir, io: std.Io, path: []const u8, b
     };
 }
 
-/// Stream a file from one directory to another without loading it into memory.
 pub fn copyFileCreatingParents(src_dir: std.Io.Dir, src_path: []const u8, dest_dir: std.Io.Dir, dest_path: []const u8, io: std.Io) !void {
     try std.Io.Dir.copyFile(src_dir, src_path, dest_dir, dest_path, io, .{ .make_path = true });
 }
@@ -57,17 +47,16 @@ pub fn pathExists(dir: std.Io.Dir, io: std.Io, path: []const u8) bool {
     return true;
 }
 
-/// Delete a file, then remove any parent directories that became empty.
-pub fn deleteFileAndEmptyParents(dir: std.Io.Dir, io: std.Io, path: []const u8) void {
-    dir.deleteFile(io, path) catch return;
+pub fn deleteFileAndEmptyParents(dir: std.Io.Dir, io: std.Io, path: []const u8) bool {
+    dir.deleteFile(io, path) catch return false;
     var parent = std.fs.path.dirname(path);
     while (parent) |p| : (parent = std.fs.path.dirname(p)) {
         if (p.len == 0) break;
-        dir.deleteDir(io, p) catch break; // not empty (or gone): stop climbing
+        dir.deleteDir(io, p) catch break;
     }
+    return true;
 }
 
-/// Cheap change detector for files that are copied verbatim: path + size + mtime.
 pub fn hashFileStat(rel: []const u8, stat: std.Io.File.Stat) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(rel);
@@ -81,38 +70,38 @@ pub fn hashFileStat(rel: []const u8, stat: std.Io.File.Stat) u64 {
     return hasher.final();
 }
 
-/// True when `path` is safe to use relative to an output directory:
-/// relative, non-empty, and free of `.`/`..`/empty segments.
 pub fn isSafeRelativePath(path: []const u8) bool {
     if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |segment| {
         if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return false;
-        if (std.mem.indexOfScalar(u8, segment, '\\') != null) return false;
+        for (segment) |ch| {
+            if (ch < 0x20 or ch == 0x7f or ch == '\\' or ch == ':') return false;
+        }
     }
     return true;
 }
 
-/// Absolute, normalised form of `path` (no symlink resolution).
 fn absolutePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
-    // Always resolve against the working directory: an absolute `path` replaces it,
-    // and on Windows a rooted path without a drive ("\\site") picks up the current drive.
     const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
     return std.fs.path.resolve(allocator, &.{ cwd, path });
 }
 
-/// True when writing into (or deleting) `out_dir` could destroy the site's
-/// sources: the output directory is the site root or one of its ancestors
-/// (including ones reached through `..`).
+/// True if `out_dir` is `site_root` or an ancestor of it.
 pub fn outputWouldClobberSource(allocator: std.mem.Allocator, io: std.Io, site_root: []const u8, out_dir: []const u8) !bool {
     const root = try absolutePath(allocator, io, site_root);
     defer allocator.free(root);
     const out = try absolutePath(allocator, io, out_dir);
     defer allocator.free(out);
-    if (std.mem.eql(u8, root, out)) return true;
-    if (!std.mem.startsWith(u8, root, out)) return false;
-    // `out` is a path prefix of `root`: an ancestor only if it ends at a separator.
+    const case_insensitive = builtin.os.tag == .windows or builtin.os.tag == .macos;
+    if (case_insensitive) {
+        if (std.ascii.eqlIgnoreCase(root, out)) return true;
+        if (!std.ascii.startsWithIgnoreCase(root, out)) return false;
+    } else {
+        if (std.mem.eql(u8, root, out)) return true;
+        if (!std.mem.startsWith(u8, root, out)) return false;
+    }
     return std.fs.path.isSep(out[out.len - 1]) or std.fs.path.isSep(root[out.len]);
 }
 

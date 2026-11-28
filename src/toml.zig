@@ -20,16 +20,13 @@ pub const TomlError = error{
 pub fn parse(allocator: std.mem.Allocator, source: []const u8, err_info: ?*ErrorInfo) TomlError!Value {
     var p = Parser{
         .allocator = allocator,
-        .src = stripBom(source),
+        .src = value_mod.stripBom(source),
         .err_info = err_info,
     };
     return p.parseDocument();
 }
 
-fn stripBom(s: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, s, "\xEF\xBB\xBF")) return s[3..];
-    return s;
-}
+const max_depth = 128;
 
 const Parser = struct {
     allocator: std.mem.Allocator,
@@ -37,6 +34,7 @@ const Parser = struct {
     pos: usize = 0,
     line: usize = 1,
     col: usize = 1,
+    depth: usize = 0,
     err_info: ?*ErrorInfo = null,
 
     fn fail(self: *Parser, comptime err: TomlError, msg: []const u8) TomlError {
@@ -117,7 +115,6 @@ const Parser = struct {
         var root = Value.emptyMap();
         var current_table_path: std.ArrayList([]const u8) = .empty;
         defer current_table_path.deinit(self.allocator);
-        var current_is_array_elem = false;
 
         while (true) {
             self.skipWsAndComments();
@@ -130,6 +127,7 @@ const Parser = struct {
 
                 self.skipInlineWs();
                 const keys = try self.parseKeyPath();
+                defer self.allocator.free(keys);
                 self.skipInlineWs();
 
                 if (self.peek() != ']') return self.fail(error.UnexpectedToken, "Expected ']' in table header");
@@ -141,16 +139,15 @@ const Parser = struct {
                 try self.expectLineEndOrEof();
 
                 if (is_array_table) {
-                    _ = try self.ensureArrayTable(&root, keys);
-                    current_is_array_elem = true;
+                    try self.ensureArrayTable(&root, keys);
                 } else {
                     _ = try self.ensureTable(&root, keys);
-                    current_is_array_elem = false;
                 }
                 current_table_path.clearRetainingCapacity();
                 try current_table_path.appendSlice(self.allocator, keys);
             } else {
                 const keys = try self.parseKeyPath();
+                defer self.allocator.free(keys);
                 self.skipInlineWs();
                 if (self.peek() != '=') return self.fail(error.UnexpectedToken, "Expected '=' after key");
                 _ = self.advance();
@@ -158,14 +155,14 @@ const Parser = struct {
                 const val = try self.parseValue();
                 try self.expectLineEndOrEof();
 
-                const target = try self.resolveTablePtr(&root, current_table_path.items, current_is_array_elem);
+                const target = try self.resolveTablePtr(&root, current_table_path.items);
                 try self.assignNested(target, keys, val);
             }
         }
         return root;
     }
 
-    fn resolveTablePtr(self: *Parser, root: *Value, path: []const []const u8, _: bool) TomlError!*Value {
+    fn resolveTablePtr(self: *Parser, root: *Value, path: []const []const u8) TomlError!*Value {
         var cur = root;
         for (path) |seg| {
             if (cur.* != .map) return self.fail(error.TypeConflict, "Expected table");
@@ -173,6 +170,7 @@ const Parser = struct {
             if (ptr.* == .list) {
                 if (ptr.list.items.len == 0) return self.fail(error.TypeConflict, "Empty array of tables");
                 cur = &ptr.list.items[ptr.list.items.len - 1];
+                if (cur.* != .map) return self.fail(error.TypeConflict, "Array element is not a table");
             } else if (ptr.* == .map) {
                 cur = ptr;
             } else {
@@ -190,6 +188,7 @@ const Parser = struct {
                 if (existing.* == .list) {
                     if (existing.list.items.len == 0) return self.fail(error.TypeConflict, "Empty array table");
                     cur = &existing.list.items[existing.list.items.len - 1];
+                    if (cur.* != .map) return self.fail(error.TypeConflict, "Key already defined as non-table array");
                 } else if (existing.* == .map) {
                     cur = existing;
                 } else {
@@ -204,7 +203,7 @@ const Parser = struct {
         return cur;
     }
 
-    fn ensureArrayTable(self: *Parser, root: *Value, path: []const []const u8) TomlError!*Value {
+    fn ensureArrayTable(self: *Parser, root: *Value, path: []const []const u8) TomlError!void {
         if (path.len == 0) return self.fail(error.InvalidKey, "Empty array table key");
         var cur = root;
         if (path.len > 1) {
@@ -214,15 +213,15 @@ const Parser = struct {
         if (cur.* != .map) return self.fail(error.TypeConflict, "Cannot define array table in non-table");
         if (cur.map.getPtr(last)) |existing| {
             if (existing.* != .list) return self.fail(error.TypeConflict, "Key already defined as non-array");
+            if (existing.list.items.len > 0 and existing.list.items[0] != .map) {
+                return self.fail(error.TypeConflict, "Cannot append table to non-table array");
+            }
             try existing.list.append(self.allocator, Value.emptyMap());
-            return &existing.list.items[existing.list.items.len - 1];
         } else {
             const owned_last = try self.allocator.dupe(u8, last);
             var list = Value.emptyList();
             try list.list.append(self.allocator, Value.emptyMap());
             try cur.map.put(self.allocator, owned_last, list);
-            const list_ptr = cur.map.getPtr(owned_last).?;
-            return &list_ptr.list.items[0];
         }
     }
 
@@ -329,12 +328,22 @@ const Parser = struct {
         if (std.mem.eql(u8, raw, "-inf")) return .{ .float_val = -std.math.inf(f64) };
         if (std.mem.eql(u8, raw, "nan") or std.mem.eql(u8, raw, "+nan") or std.mem.eql(u8, raw, "-nan")) return .{ .float_val = std.math.nan(f64) };
 
-        // Strip underscores after basic validation
+        const is_hex = std.mem.startsWith(u8, raw, "0x");
+        const is_oct = std.mem.startsWith(u8, raw, "0o");
+        const is_bin = std.mem.startsWith(u8, raw, "0b");
+
         var clean: std.ArrayList(u8) = .empty;
         defer clean.deinit(self.allocator);
         for (raw, 0..) |c, idx| {
             if (c == '_') {
                 if (idx == 0 or idx + 1 >= raw.len) return self.fail(error.InvalidNumber, "Leading or trailing underscore in number");
+                const prev = raw[idx - 1];
+                const next = raw[idx + 1];
+                const valid = if (is_hex)
+                    std.ascii.isHex(prev) and std.ascii.isHex(next) and idx >= 2
+                else
+                    std.ascii.isDigit(prev) and std.ascii.isDigit(next);
+                if (!valid) return self.fail(error.InvalidNumber, "Underscore must be surrounded by digits");
                 continue;
             }
             try clean.append(self.allocator, c);
@@ -342,16 +351,11 @@ const Parser = struct {
         const s = clean.items;
         if (s.len == 0) return self.fail(error.InvalidNumber, "Empty number");
 
-        if (std.mem.startsWith(u8, s, "0x")) {
-            const v = std.fmt.parseInt(i64, s[2..], 16) catch return self.fail(error.InvalidNumber, "Invalid hex integer");
-            return .{ .int_val = v };
-        }
-        if (std.mem.startsWith(u8, s, "0o")) {
-            const v = std.fmt.parseInt(i64, s[2..], 8) catch return self.fail(error.InvalidNumber, "Invalid octal integer");
-            return .{ .int_val = v };
-        }
-        if (std.mem.startsWith(u8, s, "0b")) {
-            const v = std.fmt.parseInt(i64, s[2..], 2) catch return self.fail(error.InvalidNumber, "Invalid binary integer");
+        if (is_hex or is_oct or is_bin) {
+            const digits = s[2..];
+            if (digits.len == 0 or digits[0] == '+' or digits[0] == '-') return self.fail(error.InvalidNumber, "Invalid base-prefixed integer");
+            const base: u8 = if (is_hex) 16 else if (is_oct) 8 else 2;
+            const v = std.fmt.parseInt(i64, digits, base) catch return self.fail(error.InvalidNumber, "Invalid base-prefixed integer");
             return .{ .int_val = v };
         }
 
@@ -364,18 +368,21 @@ const Parser = struct {
         return .{ .int_val = i };
     }
 
+    fn trimOpeningNewline(self: *Parser) void {
+        if (self.peek() == '\r' and self.peekAt(1) == '\n') {
+            _ = self.advance();
+            _ = self.advance();
+        } else if (self.peek() == '\n') {
+            _ = self.advance();
+        }
+    }
+
     fn parseBasicString(self: *Parser, multiline: bool) TomlError![]const u8 {
         if (multiline) {
             _ = self.advance();
             _ = self.advance();
             _ = self.advance();
-            // Trim immediate newline after opening delimiter
-            if (self.peek() == '\r' and self.peekAt(1) == '\n') {
-                _ = self.advance();
-                _ = self.advance();
-            } else if (self.peek() == '\n') {
-                _ = self.advance();
-            }
+            self.trimOpeningNewline();
         } else {
             _ = self.advance();
         }
@@ -385,20 +392,17 @@ const Parser = struct {
 
         while (self.peek()) |ch| {
             if (multiline and ch == '"' and self.peekAt(1) == '"' and self.peekAt(2) == '"') {
-                // Up to 2 extra quotes before closing """
                 var qcount: usize = 0;
                 while (self.peekAt(qcount) == '"') : (qcount += 1) {}
-                if (qcount <= 5) {
-                    const extra = qcount - 3;
-                    for (0..extra) |_| {
-                        try out.append(self.allocator, '"');
-                        _ = self.advance();
-                    }
+                if (qcount > 5) return self.fail(error.UnexpectedToken, "Too many consecutive quotes in multiline string");
+                for (0..qcount - 3) |_| {
+                    try out.append(self.allocator, '"');
                     _ = self.advance();
-                    _ = self.advance();
-                    _ = self.advance();
-                    return out.toOwnedSlice(self.allocator);
                 }
+                _ = self.advance();
+                _ = self.advance();
+                _ = self.advance();
+                return out.toOwnedSlice(self.allocator);
             }
             if (!multiline and ch == '"') {
                 _ = self.advance();
@@ -411,7 +415,7 @@ const Parser = struct {
                 _ = self.advance();
                 const esc = self.peek() orelse return self.fail(error.UnterminatedString, "Unterminated escape");
                 if (multiline and (esc == ' ' or esc == '\t' or esc == '\r' or esc == '\n')) {
-                    // Line-ending backslash: trim whitespace and newlines
+                    // Line-ending backslash trims whitespace and newlines.
                     var saw_nl = false;
                     while (self.peek()) |wc| {
                         if (wc == '\n') {
@@ -448,6 +452,7 @@ const Parser = struct {
     fn appendUnicodeEscape(self: *Parser, out: *std.ArrayList(u8), digits: usize) TomlError!void {
         if (self.pos + digits > self.src.len) return self.fail(error.InvalidEscape, "Truncated unicode escape");
         const hex = self.src[self.pos .. self.pos + digits];
+        for (hex) |c| if (!std.ascii.isHex(c)) return self.fail(error.InvalidEscape, "Invalid unicode scalar");
         for (0..digits) |_| _ = self.advance();
         const cp = std.fmt.parseInt(u21, hex, 16) catch return self.fail(error.InvalidEscape, "Invalid unicode scalar");
         var buf: [4]u8 = undefined;
@@ -460,12 +465,7 @@ const Parser = struct {
             _ = self.advance();
             _ = self.advance();
             _ = self.advance();
-            if (self.peek() == '\r' and self.peekAt(1) == '\n') {
-                _ = self.advance();
-                _ = self.advance();
-            } else if (self.peek() == '\n') {
-                _ = self.advance();
-            }
+            self.trimOpeningNewline();
         } else {
             _ = self.advance();
         }
@@ -477,17 +477,15 @@ const Parser = struct {
             if (multiline and ch == '\'' and self.peekAt(1) == '\'' and self.peekAt(2) == '\'') {
                 var qcount: usize = 0;
                 while (self.peekAt(qcount) == '\'') : (qcount += 1) {}
-                if (qcount <= 5) {
-                    const extra = qcount - 3;
-                    for (0..extra) |_| {
-                        try out.append(self.allocator, '\'');
-                        _ = self.advance();
-                    }
+                if (qcount > 5) return self.fail(error.UnexpectedToken, "Too many consecutive quotes in multiline literal string");
+                for (0..qcount - 3) |_| {
+                    try out.append(self.allocator, '\'');
                     _ = self.advance();
-                    _ = self.advance();
-                    _ = self.advance();
-                    return out.toOwnedSlice(self.allocator);
                 }
+                _ = self.advance();
+                _ = self.advance();
+                _ = self.advance();
+                return out.toOwnedSlice(self.allocator);
             }
             if (!multiline and ch == '\'') {
                 _ = self.advance();
@@ -503,7 +501,11 @@ const Parser = struct {
     }
 
     fn parseArray(self: *Parser) TomlError!Value {
-        _ = self.advance(); // '['
+        if (self.depth >= max_depth) return self.fail(error.UnexpectedToken, "TOML nesting too deep");
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        _ = self.advance();
         var list = Value.emptyList();
         while (true) {
             self.skipWsAndComments();
@@ -528,7 +530,11 @@ const Parser = struct {
     }
 
     fn parseInlineTable(self: *Parser) TomlError!Value {
-        _ = self.advance(); // '{'
+        if (self.depth >= max_depth) return self.fail(error.UnexpectedToken, "TOML nesting too deep");
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        _ = self.advance();
         var tbl = Value.emptyMap();
         self.skipInlineWs();
         if (self.peek() == '}') {
@@ -538,6 +544,7 @@ const Parser = struct {
         while (true) {
             self.skipInlineWs();
             const keys = try self.parseKeyPath();
+            defer self.allocator.free(keys);
             self.skipInlineWs();
             if (self.peek() != '=') return self.fail(error.UnexpectedToken, "Expected '=' in inline table");
             _ = self.advance();

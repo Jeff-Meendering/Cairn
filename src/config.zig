@@ -14,25 +14,19 @@ pub const MenuItem = struct {
     parent: ?[]const u8 = null,
 };
 
-/// One entry of `[languages.<code>]`. Sites without that table are single-language.
 pub const Language = struct {
     code: []const u8,
-    /// Display name for language switchers ("Français").
     name: []const u8,
     weight: i64 = 0,
-    /// Directory inside content/ that holds this language's files ("fr" for
-    /// content/fr/). Empty when translations are told apart by file name (post.fr.md).
+    /// Subdirectory under content/ for this language ("" if using filename suffixes).
     content_dir: []const u8 = "",
-    /// Raw table, kept for per-language overrides (title, description, params, menus).
     table: Value = .null_val,
 };
 
 pub const Config = struct {
     title: []const u8 = "My Cairn Site",
-    /// Site URL without trailing slash ("https://example.com/docs").
     base_url: []const u8 = "",
-    /// Path component of `base_url` without trailing slash ("/docs"; "" at the domain root).
-    /// Every generated URL is prefixed with it so sites work when deployed to a sub-path.
+    /// Path component of `base_url` without trailing slash ("/docs", or "" at root).
     base_path: []const u8 = "",
     language: []const u8 = "en",
     description: []const u8 = "",
@@ -46,26 +40,17 @@ pub const Config = struct {
     enable_sitemap: bool = true,
     enable_robots: bool = true,
     enable_search: bool = true,
-    /// Size budget for `search-index.json` in kilobytes (0 = unlimited). Small
-    /// sites get full-text search; on large sites each page's body is trimmed
-    /// evenly so the index stays quick to download.
+    /// Size budget for `search-index.json` in KB (0 = unlimited).
     search_max_kb: usize = 2048,
-    /// Markdown images wider than this are published as a resized copy
-    /// (PNG and JPEG). 0 leaves every image as it is.
+    /// Max width for resized PNG/JPEG copies (0 = disabled).
     image_max_width: usize = 0,
-    /// JPEG quality (1-100) for resized images.
     image_quality: usize = 82,
-    /// Add intrinsic `width`/`height` to Markdown images so pages do not shift while loading.
     image_dimensions: bool = true,
-    /// Maps plural taxonomy name (e.g. "tags") -> singular name (e.g. "tag")
     taxonomies: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
-    /// Maps menu name (e.g. "main") -> ordered menu items
     menus: std.StringArrayHashMapUnmanaged([]MenuItem) = .empty,
-    /// Arbitrary site parameters from `[params]`
     params: value_mod.Map = .empty,
-    /// Configured languages, default language first. Empty for single-language sites.
+    /// Configured languages, default first (empty for single-language sites).
     languages: []const Language = &.{},
-    /// Raw TOML text hash for incremental build invalidation
     config_hash: u64 = 0,
 
     pub fn defaults(allocator: std.mem.Allocator) !Config {
@@ -75,25 +60,20 @@ pub const Config = struct {
         return cfg;
     }
 
-    /// Set `base_url` (and the derived `base_path`) from a config value or CLI override.
     pub fn setBaseUrl(self: *Config, url: []const u8) void {
         self.base_url = std.mem.trimEnd(u8, std.mem.trim(u8, url, " \t"), "/");
         self.base_path = basePathOf(self.base_url);
     }
 
-    /// Scheme and host of `base_url` ("https://example.com"), or "" when unset.
     pub fn origin(self: *const Config) []const u8 {
         return self.base_url[0 .. self.base_url.len - self.base_path.len];
     }
 
-    /// Absolute URL for a site-relative URL that already includes `base_path`.
     pub fn absUrl(self: *const Config, allocator: std.mem.Allocator, rel_url: []const u8) ![]u8 {
         return std.fmt.allocPrint(allocator, "{s}{s}", .{ self.origin(), rel_url });
     }
 
-    /// The configuration as seen by one language: `language` is its code and any
-    /// `title`, `description`, `author`, `params` or `menus` set under
-    /// `[languages.<code>]` override the site-wide values.
+    /// Copy this config with per-language overrides applied.
     pub fn forLanguage(self: *const Config, allocator: std.mem.Allocator, lang: Language) !Config {
         var cfg = self.*;
         cfg.language = lang.code;
@@ -110,13 +90,7 @@ pub const Config = struct {
         };
         if (table.get("params")) |pv| {
             if (pv.asMap()) |overrides| {
-                var merged: value_mod.Map = .empty;
-                try merged.ensureTotalCapacity(allocator, self.params.count() + overrides.count());
-                var base_it = self.params.iterator();
-                while (base_it.next()) |entry| merged.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
-                var over_it = overrides.iterator();
-                while (over_it.next()) |entry| merged.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
-                cfg.params = merged;
+                cfg.params = try mergeMaps(allocator, self.params, overrides);
             }
         }
         if (table.get("menus") orelse table.get("menu")) |mv| {
@@ -136,6 +110,7 @@ pub const Config = struct {
             error.FileNotFound => return cfg,
             else => |e| return e,
         };
+        defer allocator.free(contents);
         cfg.config_hash = std.hash.Wyhash.hash(0, contents);
         try parseInto(allocator, contents, &cfg, diagnostics);
         return cfg;
@@ -150,17 +125,17 @@ pub const Config = struct {
 
     pub fn toValue(self: *const Config, allocator: std.mem.Allocator) !Value {
         var map = Value.emptyMap();
-        try map.put(allocator, "title", .{ .string = self.title });
-        try map.put(allocator, "base_url", .{ .string = self.base_url });
-        try map.put(allocator, "base_path", .{ .string = self.base_path });
-        try map.put(allocator, "enable_sitemap", .{ .bool_val = self.enable_sitemap });
-        try map.put(allocator, "language", .{ .string = self.language });
-        try map.put(allocator, "description", .{ .string = self.description });
-        try map.put(allocator, "author", .{ .string = self.author });
-        try map.put(allocator, "paginate", .{ .int_val = @intCast(self.paginate) });
-        try map.put(allocator, "enable_rss", .{ .bool_val = self.enable_rss });
-        try map.put(allocator, "enable_search", .{ .bool_val = self.enable_search });
-        try map.put(allocator, "params", .{ .map = self.params });
+        try map.map.put(allocator, "title", .{ .string = self.title });
+        try map.map.put(allocator, "base_url", .{ .string = self.base_url });
+        try map.map.put(allocator, "base_path", .{ .string = self.base_path });
+        try map.map.put(allocator, "enable_sitemap", .{ .bool_val = self.enable_sitemap });
+        try map.map.put(allocator, "language", .{ .string = self.language });
+        try map.map.put(allocator, "description", .{ .string = self.description });
+        try map.map.put(allocator, "author", .{ .string = self.author });
+        try map.map.put(allocator, "paginate", .{ .int_val = std.math.cast(i64, self.paginate) orelse std.math.maxInt(i64) });
+        try map.map.put(allocator, "enable_rss", .{ .bool_val = self.enable_rss });
+        try map.map.put(allocator, "enable_search", .{ .bool_val = self.enable_search });
+        try map.map.put(allocator, "params", .{ .map = self.params });
 
         var menus_val = Value.emptyMap();
         var mit = self.menus.iterator();
@@ -168,24 +143,25 @@ pub const Config = struct {
             var list = Value.emptyList();
             for (entry.value_ptr.*) |item| {
                 var im = Value.emptyMap();
-                try im.put(allocator, "name", .{ .string = item.name });
-                try im.put(allocator, "url", .{ .string = item.url });
-                try im.put(allocator, "weight", .{ .int_val = item.weight });
-                if (item.identifier) |id| try im.put(allocator, "identifier", .{ .string = id });
-                if (item.parent) |p| try im.put(allocator, "parent", .{ .string = p });
+                try im.map.put(allocator, "name", .{ .string = item.name });
+                try im.map.put(allocator, "url", .{ .string = item.url });
+                try im.map.put(allocator, "weight", .{ .int_val = item.weight });
+                if (item.identifier) |id| try im.map.put(allocator, "identifier", .{ .string = id });
+                if (item.parent) |p| try im.map.put(allocator, "parent", .{ .string = p });
                 try list.list.append(allocator, im);
             }
             try menus_val.put(allocator, entry.key_ptr.*, list);
         }
-        try map.put(allocator, "menus", menus_val);
+        try map.map.put(allocator, "menus", menus_val);
         return map;
     }
 
     pub fn sampleFile(site_title: []const u8, allocator: std.mem.Allocator) ![]u8 {
         var escaped: std.ArrayList(u8) = .empty;
+        defer escaped.deinit(allocator);
         for (site_title) |ch| {
             if (ch == '"' or ch == '\\') try escaped.append(allocator, '\\');
-            if (ch >= 0x20) try escaped.append(allocator, ch);
+            if (ch >= 0x20 and ch != 0x7f) try escaped.append(allocator, ch);
         }
         return std.fmt.allocPrint(allocator,
             \\title = "{s}"
@@ -225,6 +201,27 @@ pub const Config = struct {
     }
 };
 
+fn mergeMaps(allocator: std.mem.Allocator, base: value_mod.Map, overrides: value_mod.Map) !value_mod.Map {
+    var merged: value_mod.Map = .empty;
+    try merged.ensureTotalCapacity(allocator, base.count() + overrides.count());
+    var base_it = base.iterator();
+    while (base_it.next()) |entry| merged.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+    var over_it = overrides.iterator();
+    while (over_it.next()) |entry| {
+        if (entry.value_ptr.* == .map) {
+            if (merged.get(entry.key_ptr.*)) |existing| {
+                if (existing == .map) {
+                    const nested = try mergeMaps(allocator, existing.map, entry.value_ptr.map);
+                    merged.putAssumeCapacity(entry.key_ptr.*, .{ .map = nested });
+                    continue;
+                }
+            }
+        }
+        merged.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+    }
+    return merged;
+}
+
 fn basePathOf(base_url: []const u8) []const u8 {
     const after_scheme = if (std.mem.indexOf(u8, base_url, "://")) |idx| idx + 3 else 0;
     const slash = std.mem.indexOfScalarPos(u8, base_url, after_scheme, '/') orelse return "";
@@ -232,22 +229,18 @@ fn basePathOf(base_url: []const u8) []const u8 {
 }
 
 const known_keys = [_][]const u8{
-    "image_max_width", "image_quality", "image_dimensions",
-    "title",           "site_title",    "base_url",
-    "baseURL",         "language",      "languageCode",
-    "description",     "author",        "theme",
-    "output_dir",      "publishDir",    "paginate",
-    "summary_length",  "raw_html",      "enable_rss",
-    "enable_sitemap",  "enable_robots", "enable_search",
-    "taxonomies",      "params",        "menus",
-    "menu",            "languages",     "default_language",
-    "search_max_kb",
+    "author",          "base_url",        "baseURL",         "default_language",
+    "description",     "enable_robots",   "enable_rss",      "enable_search",
+    "enable_sitemap",  "image_dimensions", "image_max_width", "image_quality",
+    "language",        "languageCode",    "languages",       "menu",
+    "menus",           "output_dir",      "paginate",        "params",
+    "publishDir",      "raw_html",        "search_max_kb",   "site_title",
+    "summary_length",  "taxonomies",      "theme",           "title",
 };
 
 const Field = enum { string, int, boolean, table };
 
-/// Read `key` and warn (rather than silently ignore) when it has the wrong type.
-fn typed(root: Value, key: []const u8, comptime want: Field, diagnostics: ?*Diagnostics) !?Value {
+fn getTyped(root: Value, key: []const u8, comptime want: Field, diagnostics: ?*Diagnostics) !?Value {
     const v = root.get(key) orelse return null;
     const ok = switch (want) {
         .string => v == .string,
@@ -270,11 +263,24 @@ fn typed(root: Value, key: []const u8, comptime want: Field, diagnostics: ?*Diag
     return null;
 }
 
-fn typedAny(root: Value, comptime keys: []const []const u8, comptime want: Field, diagnostics: ?*Diagnostics) !?Value {
+fn getTypedAny(root: Value, comptime keys: []const []const u8, comptime want: Field, diagnostics: ?*Diagnostics) !?Value {
     inline for (keys) |key| {
-        if (try typed(root, key, want, diagnostics)) |v| return v;
+        if (try getTyped(root, key, want, diagnostics)) |v| return v;
     }
     return null;
+}
+
+fn parseIntRange(root: Value, key: []const u8, min_val: i64, max_val: i64, target: *usize, diagnostics: ?*Diagnostics) !void {
+    const v = (try getTyped(root, key, .int, diagnostics)) orelse return;
+    if (v.int_val >= min_val and v.int_val <= max_val) {
+        if (std.math.cast(usize, v.int_val)) |n| {
+            target.* = n;
+            return;
+        }
+    }
+    if (diagnostics) |diag| {
+        try diag.warnFmt("config-value", "cairn.toml", null, "'{s}' value {d} is out of range; the default was kept", .{ key, v.int_val });
+    }
 }
 
 fn parseInto(allocator: std.mem.Allocator, contents: []const u8, cfg: *Config, diagnostics: ?*Diagnostics) !void {
@@ -286,7 +292,6 @@ fn parseInto(allocator: std.mem.Allocator, contents: []const u8, cfg: *Config, d
         return err;
     };
 
-    // Typos in key names are the most common config mistake; point them out.
     if (diagnostics) |diag| {
         var kit = root.map.iterator();
         outer: while (kit.next()) |entry| {
@@ -295,103 +300,90 @@ fn parseInto(allocator: std.mem.Allocator, contents: []const u8, cfg: *Config, d
         }
     }
 
-    if (try typedAny(root, &.{ "title", "site_title" }, .string, diagnostics)) |v| cfg.title = v.string;
-    if (try typedAny(root, &.{ "base_url", "baseURL" }, .string, diagnostics)) |v| cfg.setBaseUrl(v.string);
-    if (try typedAny(root, &.{ "language", "languageCode" }, .string, diagnostics)) |v| {
+    if (try getTypedAny(root, &.{ "title", "site_title" }, .string, diagnostics)) |v| cfg.title = v.string;
+    if (try getTypedAny(root, &.{ "base_url", "baseURL" }, .string, diagnostics)) |v| cfg.setBaseUrl(v.string);
+    if (try getTypedAny(root, &.{ "language", "languageCode" }, .string, diagnostics)) |v| {
         if (v.string.len > 0) cfg.language = v.string;
     }
-    if (try typed(root, "description", .string, diagnostics)) |v| cfg.description = v.string;
-    if (try typed(root, "author", .string, diagnostics)) |v| cfg.author = v.string;
-    if (try typed(root, "theme", .string, diagnostics)) |v| cfg.theme = if (v.string.len == 0) null else v.string;
-    if (try typedAny(root, &.{ "output_dir", "publishDir" }, .string, diagnostics)) |v| {
+    if (try getTyped(root, "description", .string, diagnostics)) |v| cfg.description = v.string;
+    if (try getTyped(root, "author", .string, diagnostics)) |v| cfg.author = v.string;
+    if (try getTyped(root, "theme", .string, diagnostics)) |v| cfg.theme = if (v.string.len == 0) null else v.string;
+    if (try getTypedAny(root, &.{ "output_dir", "publishDir" }, .string, diagnostics)) |v| {
         if (v.string.len > 0) cfg.output_dir = v.string;
     }
-    if (try typed(root, "paginate", .int, diagnostics)) |v| {
-        if (v.int_val >= 0) cfg.paginate = @intCast(v.int_val);
-    }
-    if (try typed(root, "summary_length", .int, diagnostics)) |v| {
-        if (v.int_val > 0) cfg.summary_length = @intCast(v.int_val);
-    }
-    if (try typed(root, "raw_html", .boolean, diagnostics)) |v| cfg.raw_html = v.bool_val;
-    if (try typed(root, "enable_rss", .boolean, diagnostics)) |v| cfg.enable_rss = v.bool_val;
-    if (try typed(root, "enable_sitemap", .boolean, diagnostics)) |v| cfg.enable_sitemap = v.bool_val;
-    if (try typed(root, "enable_robots", .boolean, diagnostics)) |v| cfg.enable_robots = v.bool_val;
-    if (try typed(root, "enable_search", .boolean, diagnostics)) |v| cfg.enable_search = v.bool_val;
-    if (try typed(root, "image_max_width", .int, diagnostics)) |v| {
-        if (v.int_val >= 0) cfg.image_max_width = @intCast(v.int_val);
-    }
-    if (try typed(root, "image_quality", .int, diagnostics)) |v| {
-        if (v.int_val >= 1 and v.int_val <= 100) cfg.image_quality = @intCast(v.int_val);
-    }
-    if (try typed(root, "image_dimensions", .boolean, diagnostics)) |v| cfg.image_dimensions = v.bool_val;
-    if (try typed(root, "search_max_kb", .int, diagnostics)) |v| {
-        if (v.int_val >= 0) cfg.search_max_kb = @intCast(v.int_val);
-    }
+    try parseIntRange(root, "paginate", 0, std.math.maxInt(i64), &cfg.paginate, diagnostics);
+    try parseIntRange(root, "summary_length", 1, std.math.maxInt(i64), &cfg.summary_length, diagnostics);
+    if (try getTyped(root, "raw_html", .boolean, diagnostics)) |v| cfg.raw_html = v.bool_val;
+    if (try getTyped(root, "enable_rss", .boolean, diagnostics)) |v| cfg.enable_rss = v.bool_val;
+    if (try getTyped(root, "enable_sitemap", .boolean, diagnostics)) |v| cfg.enable_sitemap = v.bool_val;
+    if (try getTyped(root, "enable_robots", .boolean, diagnostics)) |v| cfg.enable_robots = v.bool_val;
+    if (try getTyped(root, "enable_search", .boolean, diagnostics)) |v| cfg.enable_search = v.bool_val;
+    try parseIntRange(root, "image_max_width", 0, std.math.maxInt(u32), &cfg.image_max_width, diagnostics);
+    try parseIntRange(root, "image_quality", 1, 100, &cfg.image_quality, diagnostics);
+    if (try getTyped(root, "image_dimensions", .boolean, diagnostics)) |v| cfg.image_dimensions = v.bool_val;
+    try parseIntRange(root, "search_max_kb", 0, std.math.maxInt(i64) / 1024, &cfg.search_max_kb, diagnostics);
 
-    if (try typed(root, "taxonomies", .table, diagnostics)) |tv| {
-        if (tv.asMap()) |tmap| {
-            cfg.taxonomies.clearRetainingCapacity();
-            var it = tmap.iterator();
-            while (it.next()) |entry| {
-                const singular = entry.value_ptr.asString() orelse entry.key_ptr.*;
-                try cfg.taxonomies.put(allocator, entry.key_ptr.*, singular);
-            }
+    if (try getTyped(root, "taxonomies", .table, diagnostics)) |tv| {
+        cfg.taxonomies.clearRetainingCapacity();
+        var it = tv.map.iterator();
+        while (it.next()) |entry| {
+            const singular = entry.value_ptr.asString() orelse entry.key_ptr.*;
+            try cfg.taxonomies.put(allocator, entry.key_ptr.*, singular);
         }
     }
 
-    if (try typed(root, "params", .table, diagnostics)) |pv| {
-        if (pv.asMap()) |pmap| {
-            cfg.params = pmap;
-        }
-    }
+    if (try getTyped(root, "params", .table, diagnostics)) |pv| cfg.params = pv.map;
 
-    if (try typedAny(root, &.{ "menus", "menu" }, .table, diagnostics)) |mv| {
+    if (try getTypedAny(root, &.{ "menus", "menu" }, .table, diagnostics)) |mv| {
         try parseMenus(allocator, mv.map, &cfg.menus);
     }
 
-    if (try typed(root, "languages", .table, diagnostics)) |lv| {
-        var langs: std.ArrayList(Language) = .empty;
-        var it = lv.map.iterator();
-        while (it.next()) |entry| {
-            const table = entry.value_ptr.*;
-            if (table != .map) continue;
-            const name = if (table.get("name")) |nv| nv.asString() orelse entry.key_ptr.* else entry.key_ptr.*;
-            const weight = if (table.get("weight")) |wv| wv.asInt() orelse 0 else 0;
-            var content_dir: []const u8 = "";
-            if (table.get("content_dir") orelse table.get("contentDir")) |cv| {
-                if (cv.asString()) |raw| {
-                    // Accept both "content/fr" (Hugo's form) and "fr".
-                    var dir = std.mem.trim(u8, raw, "/ ");
-                    if (std.mem.startsWith(u8, dir, "content/")) dir = dir["content/".len..];
-                    if (std.mem.eql(u8, dir, "content") or std.mem.indexOf(u8, dir, "..") != null) {
-                        if (diagnostics) |diag| try diag.warnFmt("config-language", "cairn.toml", null, "languages.{s}.content_dir must be a directory inside content/; ignoring '{s}'", .{ entry.key_ptr.*, raw });
-                    } else {
-                        content_dir = dir;
-                    }
+    if (try getTyped(root, "languages", .table, diagnostics)) |lv| {
+        try parseLanguages(allocator, root, lv.map, cfg, diagnostics);
+    }
+}
+
+fn parseLanguages(allocator: std.mem.Allocator, root: Value, lmap: value_mod.Map, cfg: *Config, diagnostics: ?*Diagnostics) !void {
+    var langs: std.ArrayList(Language) = .empty;
+    var it = lmap.iterator();
+    while (it.next()) |entry| {
+        const table = entry.value_ptr.*;
+        if (table != .map) continue;
+        const name = if (table.get("name")) |nv| nv.asString() orelse entry.key_ptr.* else entry.key_ptr.*;
+        const weight = if (table.get("weight")) |wv| wv.asInt() orelse 0 else 0;
+        var content_dir: []const u8 = "";
+        if (table.get("content_dir") orelse table.get("contentDir")) |cv| {
+            if (cv.asString()) |raw| {
+                const normalized = try @import("paths.zig").toUrlPath(allocator, raw);
+                var dir = std.mem.trim(u8, normalized, "/ ");
+                if (std.mem.startsWith(u8, dir, "content/")) dir = std.mem.trimStart(u8, dir["content/".len..], "/");
+                if (std.mem.eql(u8, dir, "content") or (dir.len > 0 and !fsutil.isSafeRelativePath(dir))) {
+                    if (diagnostics) |diag| try diag.warnFmt("config-language", "cairn.toml", null, "languages.{s}.content_dir must be a directory inside content/; ignoring '{s}'", .{ entry.key_ptr.*, raw });
+                } else {
+                    content_dir = dir;
                 }
             }
-            try langs.append(allocator, .{ .code = entry.key_ptr.*, .name = name, .weight = weight, .content_dir = content_dir, .table = table });
         }
-        if (langs.items.len > 0) {
-            // The default language is `default_language`, else `language` if it is
-            // one of the configured codes, else the first by weight.
-            const wanted: ?[]const u8 = if (try typed(root, "default_language", .string, diagnostics)) |dv| dv.string else cfg.language;
-            const Order = struct {
-                default: ?[]const u8,
-                fn isDefault(ctx: @This(), lang: Language) bool {
-                    return ctx.default != null and std.mem.eql(u8, ctx.default.?, lang.code);
-                }
-                fn lessThan(ctx: @This(), x: Language, y: Language) bool {
-                    if (ctx.isDefault(x) != ctx.isDefault(y)) return ctx.isDefault(x);
-                    if (x.weight != y.weight) return x.weight < y.weight;
-                    return std.mem.order(u8, x.code, y.code) == .lt;
-                }
-            };
-            sorting.sort(Language, langs.items, Order{ .default = wanted }, Order.lessThan);
-            cfg.languages = try langs.toOwnedSlice(allocator);
-            cfg.language = cfg.languages[0].code;
-        }
+        try langs.append(allocator, .{ .code = entry.key_ptr.*, .name = name, .weight = weight, .content_dir = content_dir, .table = table });
     }
+    if (langs.items.len == 0) return;
+
+    // Default language: `default_language`, else `language` if present, else lowest weight.
+    const wanted: ?[]const u8 = if (try getTyped(root, "default_language", .string, diagnostics)) |dv| dv.string else cfg.language;
+    const Order = struct {
+        default: ?[]const u8,
+        fn isDefault(ctx: @This(), lang: Language) bool {
+            return ctx.default != null and std.mem.eql(u8, ctx.default.?, lang.code);
+        }
+        fn lessThan(ctx: @This(), x: Language, y: Language) bool {
+            if (ctx.isDefault(x) != ctx.isDefault(y)) return ctx.isDefault(x);
+            if (x.weight != y.weight) return x.weight < y.weight;
+            return std.mem.order(u8, x.code, y.code) == .lt;
+        }
+    };
+    sorting.sort(Language, langs.items, Order{ .default = wanted }, Order.lessThan);
+    cfg.languages = try langs.toOwnedSlice(allocator);
+    cfg.language = cfg.languages[0].code;
 }
 
 fn parseMenus(allocator: std.mem.Allocator, mmap: value_mod.Map, menus: *std.StringArrayHashMapUnmanaged([]MenuItem)) !void {

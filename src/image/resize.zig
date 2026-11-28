@@ -1,8 +1,3 @@
-//! Separable Lanczos3 resampling with precomputed 14-bit fixed-point weights:
-//! a horizontal pass into a temporary image, then a vertical pass. When
-//! shrinking, the filter support widens with the scale factor, so every source
-//! pixel contributes and the result is properly band-limited. RGBA is
-//! filtered with premultiplied alpha so transparent pixels cannot bleed colour.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const image = @import("image.zig");
@@ -20,8 +15,6 @@ fn lanczos3(x: f64) f64 {
     return 3 * @sin(px) * @sin(px / 3) / (px * px);
 }
 
-/// For each output index: the first source index it reads, how many taps,
-/// and the tap weights (which sum to exactly 1 << weight_bits).
 const Filter = struct {
     taps: usize,
     spans: [][2]u32,
@@ -44,8 +37,6 @@ const Filter = struct {
             const w = weights[i * taps ..][0..n];
             var sum: f64 = 0;
             for (0..n) |k| sum += lanczos3((@as(f64, @floatFromInt(first + k)) + 0.5 - center) / stretch);
-            // Quantise, then give the rounding remainder to the largest tap so
-            // flat areas keep their exact value.
             var total: i32 = 0;
             var peak: usize = 0;
             for (w, 0..) |*o, k| {
@@ -70,7 +61,6 @@ inline fn clamp8(v: i32) u8 {
     return @intCast(std.math.clamp(v >> weight_bits, 0, 255));
 }
 
-/// Filters one row of `C`-channel pixels horizontally.
 fn horizontal(comptime C: usize, f: *const Filter, src: []const u8, dst: []u8) void {
     for (f.spans, 0..) |span, x| {
         const w = f.weights[x * f.taps ..][0..span[1]];
@@ -83,57 +73,94 @@ fn horizontal(comptime C: usize, f: *const Filter, src: []const u8, dst: []u8) v
     }
 }
 
-/// Lanczos3 resample to exactly `new_width` x `new_height`.
+fn premultiplyRow(src: []const u8, dst: []u8, width: usize) void {
+    for (0..width) |x| {
+        const a: u32 = src[x * 4 + 3];
+        inline for (0..3) |k| dst[x * 4 + k] = @intCast((src[x * 4 + k] * a + 127) / 255);
+        dst[x * 4 + 3] = @intCast(a);
+    }
+}
+
 pub fn resize(gpa: Allocator, src: Image, new_width: u32, new_height: u32) Error!Image {
+    try image.checkDims(src.width, src.height);
+    try image.checkDims(new_width, new_height);
     const sw: usize = src.width;
     const sh: usize = src.height;
     const c: usize = src.channels;
     const dw: usize = new_width;
     const dh: usize = new_height;
-    if (sw == 0 or sh == 0 or (c != 1 and c != 3 and c != 4) or src.pixels.len < sw * sh * c) return error.InvalidImage;
-    try image.checkDims(new_width, new_height);
+    if ((c != 1 and c != 3 and c != 4) or src.pixels.len < sw * sh * c) return error.InvalidImage;
 
     var hf = try Filter.init(gpa, sw, dw);
     defer hf.deinit(gpa);
     var vf = try Filter.init(gpa, sh, dh);
     defer vf.deinit(gpa);
-    const row_len = dw * c;
-    const mid = try gpa.alloc(u8, sh * row_len);
-    defer gpa.free(mid);
-    const acc = try gpa.alloc(i32, row_len);
-    defer gpa.free(acc);
-    // Opaque RGBA needs no premultiplication (and so loses nothing to it).
+
     const translucent = c == 4 and for (0..sw * sh) |i| {
         if (src.pixels[i * 4 + 3] != 255) break true;
     } else false;
-    const premul = try gpa.alloc(u8, if (translucent) sw * 4 else 0);
-    defer gpa.free(premul);
-    const out = try gpa.alloc(u8, dh * row_len);
 
-    for (0..sh) |y| {
-        const row = src.pixels[y * sw * c ..][0 .. sw * c];
-        const dst = mid[y * row_len ..][0..row_len];
-        switch (c) {
-            1 => horizontal(1, &hf, row, dst),
-            3 => horizontal(3, &hf, row, dst),
-            else => if (!translucent) horizontal(4, &hf, row, dst) else {
-                for (0..sw) |x| {
-                    const a: u32 = row[x * 4 + 3];
-                    inline for (0..3) |k| premul[x * 4 + k] = @intCast((row[x * 4 + k] * a + 127) / 255);
-                    premul[x * 4 + 3] = @intCast(a);
-                }
-                horizontal(4, &hf, premul, dst);
-            },
+    const out = try gpa.alloc(u8, dh * dw * c);
+    errdefer gpa.free(out);
+
+    if (sh * dw <= sw * dh) {
+        const row_len = dw * c;
+        const mid = try gpa.alloc(u8, sh * row_len);
+        defer gpa.free(mid);
+        const acc = try gpa.alloc(i32, row_len);
+        defer gpa.free(acc);
+        const premul = try gpa.alloc(u8, if (translucent) sw * 4 else 0);
+        defer gpa.free(premul);
+
+        for (0..sh) |y| {
+            const row = src.pixels[y * sw * c ..][0 .. sw * c];
+            const dst = mid[y * row_len ..][0..row_len];
+            switch (c) {
+                1 => horizontal(1, &hf, row, dst),
+                3 => horizontal(3, &hf, row, dst),
+                else => if (!translucent) horizontal(4, &hf, row, dst) else {
+                    premultiplyRow(row, premul, sw);
+                    horizontal(4, &hf, premul, dst);
+                },
+            }
+        }
+        for (vf.spans, 0..) |span, y| {
+            @memset(acc, half);
+            for (vf.weights[y * vf.taps ..][0..span[1]], 0..) |wk, k| {
+                const row = mid[(span[0] + k) * row_len ..][0..row_len];
+                for (acc, row) |*a, s| a.* += @as(i32, wk) * s;
+            }
+            for (out[y * row_len ..][0..row_len], acc) |*o, a| o.* = clamp8(a);
+        }
+    } else {
+        const src_row_len = sw * c;
+        const mid_row = try gpa.alloc(u8, src_row_len);
+        defer gpa.free(mid_row);
+        const acc = try gpa.alloc(i32, src_row_len);
+        defer gpa.free(acc);
+        const premul = try gpa.alloc(u8, if (translucent) src_row_len else 0);
+        defer gpa.free(premul);
+
+        for (vf.spans, 0..) |span, y| {
+            @memset(acc, half);
+            for (vf.weights[y * vf.taps ..][0..span[1]], 0..) |wk, k| {
+                const raw_row = src.pixels[(span[0] + k) * src_row_len ..][0..src_row_len];
+                const row = if (!translucent) raw_row else blk: {
+                    premultiplyRow(raw_row, premul, sw);
+                    break :blk premul;
+                };
+                for (acc, row) |*a, s| a.* += @as(i32, wk) * s;
+            }
+            for (mid_row, acc) |*o, a| o.* = clamp8(a);
+            const dst = out[y * dw * c ..][0 .. dw * c];
+            switch (c) {
+                1 => horizontal(1, &hf, mid_row, dst),
+                3 => horizontal(3, &hf, mid_row, dst),
+                else => horizontal(4, &hf, mid_row, dst),
+            }
         }
     }
-    for (vf.spans, 0..) |span, y| {
-        @memset(acc, half);
-        for (vf.weights[y * vf.taps ..][0..span[1]], 0..) |wk, k| {
-            const row = mid[(span[0] + k) * row_len ..][0..row_len];
-            for (acc, row) |*a, s| a.* += @as(i32, wk) * s;
-        }
-        for (out[y * row_len ..][0..row_len], acc) |*o, a| o.* = clamp8(a);
-    }
+
     if (translucent) for (0..dw * dh) |i| {
         const px = out[i * 4 ..][0..4];
         const a: u32 = px[3];

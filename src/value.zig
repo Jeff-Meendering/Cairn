@@ -1,5 +1,17 @@
 const std = @import("std");
 
+const short_days = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+const full_days = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+const short_months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+const full_months = [_][]const u8{
+    "January", "February", "March",     "April",   "May",      "June",
+    "July",    "August",   "September", "October", "November", "December",
+};
+
+pub fn stripBom(s: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, s, "\xEF\xBB\xBF")) s[3..] else s;
+}
+
 pub const ParseErrorInfo = struct {
     line: usize = 1,
     column: usize = 1,
@@ -14,7 +26,7 @@ pub const Date = struct {
     minute: u8 = 0,
     second: u8 = 0,
     has_time: bool = false,
-    tz_offset_minutes: ?i16 = null, // null = local/unspecified, 0 = UTC
+    tz_offset_minutes: ?i16 = null, // null = unspecified, 0 = UTC
 
     pub fn parseIso8601(raw: []const u8) ?Date {
         const s = std.mem.trim(u8, raw, " \t\r\n");
@@ -29,15 +41,12 @@ pub const Date = struct {
         const day = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
         if (month < 1 or month > 12 or day < 1 or day > daysInMonth(year, month)) return null;
 
-        if (s.len == 10) {
-            return .{ .year = year, .month = month, .day = day };
-        }
+        if (s.len == 10) return .{ .year = year, .month = month, .day = day };
 
         const sep = s[10];
         if (sep != 'T' and sep != 't' and sep != ' ') return null;
         const rest = s[11..];
-        if (rest.len < 5) return null; // HH:MM minimum
-        if (rest[2] != ':') return null;
+        if (rest.len < 5 or rest[2] != ':') return null;
         if (!std.ascii.isDigit(rest[0]) or !std.ascii.isDigit(rest[1]) or !std.ascii.isDigit(rest[3]) or !std.ascii.isDigit(rest[4])) return null;
 
         const hour = std.fmt.parseInt(u8, rest[0..2], 10) catch return null;
@@ -52,7 +61,6 @@ pub const Date = struct {
             second = std.fmt.parseInt(u8, rest[pos + 1 .. pos + 3], 10) catch return null;
             if (second > 60) return null;
             pos += 3;
-            // Optional fractional seconds
             if (pos < rest.len and rest[pos] == '.') {
                 pos += 1;
                 const frac_start = pos;
@@ -63,19 +71,7 @@ pub const Date = struct {
 
         var tz_offset: ?i16 = null;
         if (pos < rest.len) {
-            const tz = rest[pos..];
-            if (tz.len == 1 and (tz[0] == 'Z' or tz[0] == 'z')) {
-                tz_offset = 0;
-            } else if (tz.len == 6 and (tz[0] == '+' or tz[0] == '-') and tz[3] == ':') {
-                if (!std.ascii.isDigit(tz[1]) or !std.ascii.isDigit(tz[2]) or !std.ascii.isDigit(tz[4]) or !std.ascii.isDigit(tz[5])) return null;
-                const tzh = std.fmt.parseInt(i16, tz[1..3], 10) catch return null;
-                const tzm = std.fmt.parseInt(i16, tz[4..6], 10) catch return null;
-                if (tzh > 23 or tzm > 59) return null;
-                const total = tzh * 60 + tzm;
-                tz_offset = if (tz[0] == '-') -total else total;
-            } else {
-                return null;
-            }
+            tz_offset = parseTzOffset(rest[pos..]) orelse return null;
         }
 
         return .{
@@ -88,6 +84,26 @@ pub const Date = struct {
             .has_time = true,
             .tz_offset_minutes = tz_offset,
         };
+    }
+
+    fn parseTzOffset(tz: []const u8) ?i16 {
+        if (tz.len == 1 and (tz[0] == 'Z' or tz[0] == 'z')) return 0;
+        if (tz.len < 3 or (tz[0] != '+' and tz[0] != '-')) return null;
+        if (!std.ascii.isDigit(tz[1]) or !std.ascii.isDigit(tz[2])) return null;
+        const tzh = std.fmt.parseInt(i16, tz[1..3], 10) catch return null;
+        var tzm: i16 = 0;
+        if (tz.len == 6 and tz[3] == ':') {
+            if (!std.ascii.isDigit(tz[4]) or !std.ascii.isDigit(tz[5])) return null;
+            tzm = std.fmt.parseInt(i16, tz[4..6], 10) catch return null;
+        } else if (tz.len == 5) {
+            if (!std.ascii.isDigit(tz[3]) or !std.ascii.isDigit(tz[4])) return null;
+            tzm = std.fmt.parseInt(i16, tz[3..5], 10) catch return null;
+        } else if (tz.len != 3) {
+            return null;
+        }
+        if (tzh > 23 or tzm > 59) return null;
+        const total = tzh * 60 + tzm;
+        return if (tz[0] == '-') -total else total;
     }
 
     pub fn formatDate(self: Date, allocator: std.mem.Allocator) ![]u8 {
@@ -106,7 +122,7 @@ pub const Date = struct {
                 });
             }
             const sign: u8 = if (off < 0) '-' else '+';
-            const abs_off: u16 = @intCast(if (off < 0) -off else off);
+            const abs_off: u16 = @abs(off);
             return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}{c}{d:0>2}:{d:0>2}", .{
                 y, self.month, self.day, self.hour, self.minute, self.second, sign, abs_off / 60, abs_off % 60,
             });
@@ -117,39 +133,22 @@ pub const Date = struct {
     }
 
     pub fn toRfc822(self: Date, allocator: std.mem.Allocator) ![]u8 {
-        const days = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-        const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
         const wd = self.weekday();
-        const month_str = if (self.month >= 1 and self.month <= 12) months[self.month - 1] else "Jan";
+        const month_str = if (self.month >= 1 and self.month <= 12) short_months[self.month - 1] else "Jan";
         const y: u32 = @intCast(@max(0, self.year));
         if (self.tz_offset_minutes) |off| {
             const sign: u8 = if (off < 0) '-' else '+';
-            const abs_off: u16 = @intCast(if (off < 0) -off else off);
+            const abs_off: u16 = @abs(off);
             return std.fmt.allocPrint(allocator, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} {c}{d:0>2}{d:0>2}", .{
-                days[wd], self.day, month_str, y, self.hour, self.minute, self.second, sign, abs_off / 60, abs_off % 60,
+                short_days[wd], self.day, month_str, y, self.hour, self.minute, self.second, sign, abs_off / 60, abs_off % 60,
             });
         }
         return std.fmt.allocPrint(allocator, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} +0000", .{
-            days[wd], self.day, month_str, y, self.hour, self.minute, self.second,
+            short_days[wd], self.day, month_str, y, self.hour, self.minute, self.second,
         });
     }
 
     pub fn formatStrftime(self: Date, allocator: std.mem.Allocator, fmt: []const u8) ![]u8 {
-        const full_months = [_][]const u8{
-            "January", "February", "March",     "April",   "May",      "June",
-            "July",    "August",   "September", "October", "November", "December",
-        };
-        const short_months = [_][]const u8{
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        };
-        const full_days = [_][]const u8{
-            "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
-        };
-        const short_days = [_][]const u8{
-            "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
-        };
-
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         const y: u32 = @intCast(@max(0, self.year));
@@ -194,9 +193,9 @@ pub const Date = struct {
     }
 
     /// 0 = Sunday .. 6 = Saturday (Sakamoto's algorithm)
-    pub fn weekday(self: Date) u8 {
-        const t = [_]i32{ 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
-        var y = self.year;
+    fn weekday(self: Date) u8 {
+        const t = [_]i64{ 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+        var y: i64 = self.year;
         if (self.month < 3) y -= 1;
         const m_idx: usize = if (self.month >= 1 and self.month <= 12) self.month - 1 else 0;
         const val = @mod(y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + t[m_idx] + self.day, 7);
@@ -215,7 +214,7 @@ pub const Date = struct {
         return secs;
     }
 
-    pub fn fromEpochSeconds(epoch_secs: i64) Date {
+    fn fromEpochSeconds(epoch_secs: i64) Date {
         const days = @divFloor(epoch_secs, 86400);
         const rem: u32 = @intCast(@mod(epoch_secs, 86400));
         const civil = civilFromDays(days);
@@ -240,15 +239,9 @@ pub const Date = struct {
     pub fn compare(a: Date, b: Date) std.math.Order {
         return std.math.order(a.toEpochSeconds(), b.toEpochSeconds());
     }
-
-    pub fn eql(a: Date, b: Date) bool {
-        return a.year == b.year and a.month == b.month and a.day == b.day and
-            a.hour == b.hour and a.minute == b.minute and a.second == b.second and
-            a.has_time == b.has_time and a.tz_offset_minutes == b.tz_offset_minutes;
-    }
 };
 
-pub fn daysInMonth(year: i32, month: u8) u8 {
+fn daysInMonth(year: i32, month: u8) u8 {
     return switch (month) {
         1, 3, 5, 7, 8, 10, 12 => 31,
         4, 6, 9, 11 => 30,
@@ -257,7 +250,7 @@ pub fn daysInMonth(year: i32, month: u8) u8 {
     };
 }
 
-pub fn isLeapYear(year: i32) bool {
+fn isLeapYear(year: i32) bool {
     return (@mod(year, 4) == 0 and @mod(year, 100) != 0) or (@mod(year, 400) == 0);
 }
 
@@ -275,17 +268,40 @@ fn daysFromCivil(year: i32, month: u8, day: u8) i64 {
 }
 
 fn civilFromDays(z_in: i64) struct { year: i32, month: u8, day: u8 } {
-    const z = z_in + 719468;
+    const z: i128 = @as(i128, z_in) + 719468;
     const era = @divFloor(z, 146097);
-    const doe: i64 = z - era * 146097;
-    const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    var y: i64 = yoe + era * 400;
-    const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp: i64 = @divFloor(5 * doy + 2, 153);
-    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m: i64 = if (mp < 10) mp + 3 else mp - 9;
+    const doe = z - era * 146097;
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    var y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m = if (mp < 10) mp + 3 else mp - 9;
     if (m <= 2) y += 1;
-    return .{ .year = @intCast(y), .month = @intCast(m), .day = @intCast(d) };
+    const clamped_y: i32 = @intCast(std.math.clamp(y, std.math.minInt(i32), std.math.maxInt(i32)));
+    return .{ .year = clamped_y, .month = @intCast(m), .day = @intCast(d) };
+}
+
+fn orderIntFloat(i: i64, f: f64) std.math.Order {
+    if (std.math.isNan(f)) return .lt;
+    if (f < -9223372036854775808.0) return .gt;
+    if (f >= 9223372036854775808.0) return .lt;
+    const trunc_f = @trunc(f);
+    const fi: i64 = @intFromFloat(trunc_f);
+    const ord = std.math.order(i, fi);
+    if (ord != .eq) return ord;
+    if (f > trunc_f) return .lt;
+    if (f < trunc_f) return .gt;
+    return .eq;
+}
+
+fn orderFloats(a: f64, b: f64) std.math.Order {
+    const a_nan = std.math.isNan(a);
+    const b_nan = std.math.isNan(b);
+    if (a_nan and b_nan) return .eq;
+    if (a_nan) return .gt;
+    if (b_nan) return .lt;
+    return std.math.order(a, b);
 }
 
 pub const List = std.ArrayListUnmanaged(Value);
@@ -316,28 +332,21 @@ pub const Value = union(enum) {
             .bool_val => |b| b,
             .int_val => |i| i != 0,
             .float_val => |f| f != 0.0 and !std.math.isNan(f),
-            .string => |s| s.len > 0,
-            .safe_string => |s| s.len > 0,
+            .string, .safe_string => |s| s.len > 0,
             .date => true,
             .list => |l| l.items.len > 0,
             .map => |m| m.count() > 0,
         };
     }
 
-    pub fn isSafe(self: Value) bool {
-        return self == .safe_string;
-    }
-
     pub fn asString(self: Value) ?[]const u8 {
         return switch (self) {
-            .string => |s| s,
-            .safe_string => |s| s,
+            .string, .safe_string => |s| s,
             else => null,
         };
     }
 
-    /// Like `asString`, but also renders scalars (numbers, booleans, dates) as text.
-    /// Front matter such as `title: 2024` or `tags: [2024]` should not silently vanish.
+    /// Like `asString`, also formatting scalars as text (caller owns via arena).
     pub fn coerceString(self: Value, allocator: std.mem.Allocator) !?[]const u8 {
         return switch (self) {
             .string, .safe_string => |s| s,
@@ -409,13 +418,12 @@ pub const Value = union(enum) {
 
     pub fn put(self: *Value, allocator: std.mem.Allocator, key: []const u8, val: Value) !void {
         if (self.* != .map) return error.NotAMap;
-        const owned_key = try allocator.dupe(u8, key);
-        try self.map.put(allocator, owned_key, val);
-    }
-
-    pub fn append(self: *Value, allocator: std.mem.Allocator, val: Value) !void {
-        if (self.* != .list) return error.NotAList;
-        try self.list.append(allocator, val);
+        const gop = try self.map.getOrPut(allocator, key);
+        if (!gop.found_existing) {
+            errdefer _ = self.map.pop();
+            gop.key_ptr.* = try allocator.dupe(u8, key);
+        }
+        gop.value_ptr.* = val;
     }
 
     pub fn toDisplayString(self: Value, allocator: std.mem.Allocator) ![]u8 {
@@ -424,8 +432,7 @@ pub const Value = union(enum) {
             .bool_val => |b| allocator.dupe(u8, if (b) "true" else "false"),
             .int_val => |i| std.fmt.allocPrint(allocator, "{d}", .{i}),
             .float_val => |f| std.fmt.allocPrint(allocator, "{d}", .{f}),
-            .string => |s| allocator.dupe(u8, s),
-            .safe_string => |s| allocator.dupe(u8, s),
+            .string, .safe_string => |s| allocator.dupe(u8, s),
             .date => |d| d.toIso8601(allocator),
             .list => |l| {
                 var out: std.ArrayList(u8) = .empty;
@@ -470,26 +477,24 @@ pub const Value = union(enum) {
             .bool_val => |av| b == .bool_val and av == b.bool_val,
             .int_val => |av| switch (b) {
                 .int_val => |bv| av == bv,
-                .float_val => |bv| @as(f64, @floatFromInt(av)) == bv,
+                .float_val => |bv| !std.math.isNan(bv) and orderIntFloat(av, bv) == .eq,
                 else => false,
             },
             .float_val => |av| switch (b) {
                 .float_val => |bv| av == bv,
-                .int_val => |bv| av == @as(f64, @floatFromInt(bv)),
+                .int_val => |bv| !std.math.isNan(av) and orderIntFloat(bv, av) == .eq,
                 else => false,
             },
             .date => |av| b == .date and av.compare(b.date) == .eq,
             .list => |al| {
-                if (b != .list) return false;
-                if (al.items.len != b.list.items.len) return false;
+                if (b != .list or al.items.len != b.list.items.len) return false;
                 for (al.items, b.list.items) |ai, bi| {
                     if (!ai.eql(bi)) return false;
                 }
                 return true;
             },
             .map => |am| {
-                if (b != .map) return false;
-                if (am.count() != b.map.count()) return false;
+                if (b != .map or am.count() != b.map.count()) return false;
                 var it = am.iterator();
                 while (it.next()) |entry| {
                     const bv = b.map.get(entry.key_ptr.*) orelse return false;
@@ -508,9 +513,9 @@ pub const Value = union(enum) {
 
         if (a == .date and b == .date) return a.date.compare(b.date);
         if (a == .int_val and b == .int_val) return std.math.order(a.int_val, b.int_val);
-        if (a.asFloat()) |fa| {
-            if (b.asFloat()) |fb| return std.math.order(fa, fb);
-        }
+        if (a == .int_val and b == .float_val) return orderIntFloat(a.int_val, b.float_val);
+        if (a == .float_val and b == .int_val) return orderIntFloat(b.int_val, a.float_val).invert();
+        if (a == .float_val and b == .float_val) return orderFloats(a.float_val, b.float_val);
         if (a == .bool_val and b == .bool_val) {
             return std.math.order(@intFromBool(a.bool_val), @intFromBool(b.bool_val));
         }
@@ -518,37 +523,6 @@ pub const Value = union(enum) {
             if (b.asString()) |sb| return std.mem.order(u8, sa, sb);
         }
         return std.math.order(@intFromEnum(a), @intFromEnum(b));
-    }
-
-    pub fn clone(self: Value, allocator: std.mem.Allocator) !Value {
-        return switch (self) {
-            .null_val => .null_val,
-            .bool_val => |b| .{ .bool_val = b },
-            .int_val => |i| .{ .int_val = i },
-            .float_val => |f| .{ .float_val = f },
-            .string => |s| .{ .string = try allocator.dupe(u8, s) },
-            .safe_string => |s| .{ .safe_string = try allocator.dupe(u8, s) },
-            .date => |d| .{ .date = d },
-            .list => |l| {
-                var out: List = .empty;
-                try out.ensureTotalCapacity(allocator, l.items.len);
-                for (l.items) |item| {
-                    out.appendAssumeCapacity(try item.clone(allocator));
-                }
-                return .{ .list = out };
-            },
-            .map => |m| {
-                var out: Map = .empty;
-                try out.ensureTotalCapacity(allocator, m.count());
-                var it = m.iterator();
-                while (it.next()) |entry| {
-                    const k = try allocator.dupe(u8, entry.key_ptr.*);
-                    const v = try entry.value_ptr.clone(allocator);
-                    out.putAssumeCapacity(k, v);
-                }
-                return .{ .map = out };
-            },
-        };
     }
 };
 
@@ -576,11 +550,9 @@ test "date parsing and formatting" {
     defer gpa.free(rfc);
     try std.testing.expectEqualStrings("Fri, 04 Jul 2025 14:30:15 -0500", rfc);
 
-    // Invalid leap day rejected
     try std.testing.expect(Date.parseIso8601("2025-02-29") == null);
     try std.testing.expect(Date.parseIso8601("2024-02-29") != null);
 
-    // Epoch round-trip
     const epoch = d2.toEpochSeconds();
     const back = Date.fromEpochSeconds(epoch);
     try std.testing.expectEqual(@as(u8, 19), back.hour);

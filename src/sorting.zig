@@ -1,43 +1,40 @@
-//! Sorting helpers chosen for code size.
-//!
-//! `std.mem.sort` (a stable block sort) costs 30-80 KB of machine code per
-//! element type; with a dozen call sites it made up almost a third of the
-//! binary. Nearly every sort in Cairn has a total order (ties are broken by a
-//! unique path), so an unstable heap sort gives the same result at a fraction
-//! of the size. The one place where the input order must be preserved for equal
-//! keys uses the merge sort below.
+//! Compact sorts (avoids std.mem.sort's large per-type codegen).
 const std = @import("std");
 
-/// Unstable O(n log n) sort. Use only when `lessThan` is a total order.
+pub fn lessThanString(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Unstable O(n log n) sort for total orders.
 pub fn sort(comptime T: type, items: []T, context: anytype, comptime lessThan: fn (@TypeOf(context), T, T) bool) void {
     std.sort.heap(T, items, context, lessThan);
 }
 
-/// Stable O(n log n) merge sort; `scratch` supplies a temporary buffer of the same length.
+/// Stable O(n log n) bottom-up merge sort.
 pub fn stableSort(comptime T: type, scratch: std.mem.Allocator, items: []T, context: anytype, comptime lessThan: fn (@TypeOf(context), T, T) bool) !void {
     if (items.len < 2) return;
     const buffer = try scratch.alloc(T, items.len);
     defer scratch.free(buffer);
 
-    // Bottom-up: sort short runs by insertion, then merge runs of doubling width.
     const run = 8;
     var start: usize = 0;
-    while (start < items.len) : (start += run) {
-        std.sort.insertion(T, items[start..@min(start + run, items.len)], context, lessThan);
+    while (start < items.len) {
+        const end = @min(start +| run, items.len);
+        std.sort.insertion(T, items[start..end], context, lessThan);
+        start = end;
     }
     var src = items;
     var dst = buffer;
     var width: usize = run;
-    while (width < items.len) : (width *= 2) {
+    while (width < items.len) : (width = width *| 2) {
         var lo: usize = 0;
-        while (lo < src.len) : (lo += 2 * width) {
-            const mid = @min(lo + width, src.len);
-            const hi = @min(lo + 2 * width, src.len);
+        while (lo < src.len) {
+            const mid = @min(lo +| width, src.len);
+            const hi = @min(mid +| width, src.len);
             var a = lo;
             var b = mid;
             var out = lo;
             while (a < mid and b < hi) : (out += 1) {
-                // Take from the right run only when it is strictly smaller: equal keys keep their order.
                 if (lessThan(context, src[b], src[a])) {
                     dst[out] = src[b];
                     b += 1;
@@ -49,6 +46,7 @@ pub fn stableSort(comptime T: type, scratch: std.mem.Allocator, items: []T, cont
             @memcpy(dst[out..][0 .. mid - a], src[a..mid]);
             out += mid - a;
             @memcpy(dst[out..][0 .. hi - b], src[b..hi]);
+            lo = hi;
         }
         std.mem.swap([]T, &src, &dst);
     }

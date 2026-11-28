@@ -1,10 +1,9 @@
-//! Minimal parallel-for helper built on `std.Io.Group`.
-//!
-//! Every worker owns two arenas so hot paths never contend on a shared
-//! allocator:
-//!   * `keep`    – lives until the pool is destroyed (results handed to the build)
-//!   * `scratch` – reset after every task (parser/renderer temporaries)
+//! Parallel-for worker pool with per-worker `keep` (pool lifetime) and `scratch` (per-task) arenas.
 const std = @import("std");
+
+const batch_threshold = 4096;
+const batch_size = 8;
+const scratch_retain_limit = 256 * 1024;
 
 pub const Worker = struct {
     keep: std.heap.ArenaAllocator,
@@ -16,7 +15,7 @@ pub const Pool = struct {
     workers: []Worker,
     backing: std.mem.Allocator,
 
-    /// `thread_count == 0` selects one worker per CPU (capped).
+    /// `backing` must be thread-safe; `thread_count == 0` uses one worker per CPU (max 32).
     pub fn init(backing: std.mem.Allocator, thread_count: usize) !Pool {
         const count = if (thread_count > 0) thread_count else defaultThreadCount();
         const workers = try backing.alloc(Worker, count);
@@ -39,14 +38,11 @@ pub const Pool = struct {
         self.* = undefined;
     }
 
-    pub fn defaultThreadCount() usize {
+    fn defaultThreadCount() usize {
         const cpus = std.Thread.getCpuCount() catch 1;
         return @max(1, @min(cpus, 32));
     }
 
-    /// Run `task(ctx, index, worker)` for every index in `0..count`, spreading
-    /// the work across the pool. Blocks until every task has finished.
-    /// Tasks must record their own failures in `ctx`; they cannot return errors.
     pub fn run(
         self: *Pool,
         io: std.Io,
@@ -57,7 +53,6 @@ pub const Pool = struct {
         self.runLimited(io, count, self.workers.len, ctx, task);
     }
 
-    /// Like `run`, with at most `max_workers` tasks in flight (for memory-hungry work).
     pub fn runLimited(
         self: *Pool,
         io: std.Io,
@@ -75,16 +70,14 @@ pub const Pool = struct {
             ctx: Ctx,
 
             fn loop(shared: *@This(), worker: *Worker) void {
-                // Small batches keep the atomic counter out of the hot path
-                // without starving workers near the end of the queue.
-                const batch: usize = if (shared.count >= 4096) 8 else 1;
+                const batch: usize = if (shared.count >= batch_threshold) batch_size else 1;
                 while (true) {
                     const start = shared.next.fetchAdd(batch, .monotonic);
                     if (start >= shared.count) break;
                     const end = @min(start + batch, shared.count);
                     for (start..end) |i| {
                         task(shared.ctx, i, worker);
-                        _ = worker.scratch.reset(.retain_capacity);
+                        _ = worker.scratch.reset(.{ .retain_with_limit = scratch_retain_limit });
                     }
                 }
             }
@@ -99,7 +92,7 @@ pub const Pool = struct {
             group.concurrent(io, Shared.loop, .{ &shared, &self.workers[spawned + 1] }) catch break;
         }
         Shared.loop(&shared, &self.workers[0]);
-        group.await(io) catch {};
+        group.await(io) catch group.cancel(io);
     }
 };
 

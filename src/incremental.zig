@@ -1,10 +1,4 @@
-//! Output manifest: remembers what every generated file was built from so the
-//! next build can skip unchanged writes and delete files that are no longer
-//! produced.
-//!
-//! Entries are keyed by *output path*. A file is rewritten only when the hash of
-//! what would be written differs from the recorded one, which makes skipping
-//! correct by construction: no dependency tracking can go stale.
+//! Output manifest mapping output paths to hashes to skip unchanged writes and prune stale files.
 const std = @import("std");
 const sorting = @import("sorting.zig");
 const fsutil = @import("fsutil.zig");
@@ -13,9 +7,7 @@ pub const manifest_file = ".cairn-manifest";
 const format_header = "#cairn-manifest v3";
 
 pub const Manifest = struct {
-    /// output path -> hash of the bytes (or source fingerprint) written there
     entries: std.StringHashMapUnmanaged(u64) = .empty,
-    /// Hash of every build input from the run that produced this manifest.
     input_hash: ?u64 = null,
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, out_dir_path: []const u8) Manifest {
@@ -26,7 +18,6 @@ pub const Manifest = struct {
 
         var lines = std.mem.splitScalar(u8, contents, '\n');
         const header = std.mem.trimEnd(u8, lines.next() orelse return self, "\r");
-        // Older formats tracked different things; start clean rather than misread them.
         if (!std.mem.eql(u8, header, format_header)) return self;
 
         while (lines.next()) |raw| {
@@ -38,37 +29,38 @@ pub const Manifest = struct {
             if (std.mem.eql(u8, path, "#input")) {
                 self.input_hash = hash;
             } else if (fsutil.isSafeRelativePath(path)) {
-                self.entries.put(allocator, path, hash) catch continue;
+                self.entries.put(allocator, path, hash) catch return .{};
             }
         }
         return self;
     }
 
-    /// True when `output_path` already holds content with this hash.
-    /// Safe to call from several threads while nobody mutates the manifest.
     pub fn isCurrent(self: *const Manifest, io: std.Io, out_dir: std.Io.Dir, output_path: []const u8, hash: u64) bool {
         const prev = self.entries.get(output_path) orelse return false;
         return prev == hash and fsutil.pathExists(out_dir, io, output_path);
     }
 
     pub fn save(self: *const Manifest, allocator: std.mem.Allocator, io: std.Io, out_dir: std.Io.Dir) !void {
-        const paths = try allocator.alloc([]const u8, self.entries.count());
-        defer allocator.free(paths);
-        var it = self.entries.keyIterator();
+        const Entry = struct { path: []const u8, hash: u64 };
+        const items = try allocator.alloc(Entry, self.entries.count());
+        defer allocator.free(items);
+        var it = self.entries.iterator();
         var n: usize = 0;
-        while (it.next()) |key| : (n += 1) paths[n] = key.*;
-        sorting.sort([]const u8, paths, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
+        while (it.next()) |entry| : (n += 1) {
+            items[n] = .{ .path = entry.key_ptr.*, .hash = entry.value_ptr.* };
+        }
+        sorting.sort(Entry, items, {}, struct {
+            fn lessThan(_: void, a: Entry, b: Entry) bool {
+                return std.mem.order(u8, a.path, b.path) == .lt;
             }
         }.lessThan);
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
-        try out.ensureTotalCapacity(allocator, 64 + paths.len * 64);
+        try out.ensureTotalCapacity(allocator, 64 + items.len * 64);
         try out.appendSlice(allocator, format_header ++ "\n");
         if (self.input_hash) |h| try out.print(allocator, "{x:0>16}\t#input\n", .{h});
-        for (paths) |path| try out.print(allocator, "{x:0>16}\t{s}\n", .{ self.entries.get(path).?, path });
+        for (items) |entry| try out.print(allocator, "{x:0>16}\t{s}\n", .{ entry.hash, entry.path });
         try out_dir.writeFile(io, .{ .sub_path = manifest_file, .data = out.items });
     }
 };

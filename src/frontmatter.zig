@@ -16,61 +16,17 @@ pub const FrontmatterResult = struct {
 };
 
 pub fn extract(allocator: std.mem.Allocator, source: []const u8, err_info: ?*ErrorInfo) !FrontmatterResult {
-    const clean = if (std.mem.startsWith(u8, source, "\xEF\xBB\xBF")) source[3..] else source;
+    const clean = value_mod.stripBom(source);
 
     if (startsWithDelimLine(clean, "+++")) |start_offset| {
-        if (findClosingDelim(clean, start_offset, "+++")) |closing| {
-            const fm_slice = clean[start_offset..closing.content_end];
-            var local_err: ErrorInfo = .{};
-            const parsed = toml.parse(allocator, fm_slice, &local_err) catch |e| {
-                if (err_info) |info| {
-                    info.* = .{
-                        .line = local_err.line + 1,
-                        .column = local_err.column,
-                        .message = local_err.message,
-                    };
-                }
-                return e;
-            };
-            return .{
-                .data = if (parsed == .map) parsed else Value.emptyMap(),
-                .body = clean[closing.body_start..],
-                .body_start_line = closing.body_line,
-                .format = .toml,
-            };
-        }
-        if (err_info) |info| info.* = .{ .line = 1, .column = 1, .message = "Unterminated TOML front matter (missing closing '+++')" };
-        return error.UnterminatedFrontmatter;
+        return extractDelimited(allocator, clean, start_offset, "+++", .toml, err_info);
     }
-
     if (startsWithDelimLine(clean, "---")) |start_offset| {
-        if (findClosingDelim(clean, start_offset, "---")) |closing| {
-            const fm_slice = clean[start_offset..closing.content_end];
-            var local_err: ErrorInfo = .{};
-            const parsed = yaml.parse(allocator, fm_slice, &local_err) catch |e| {
-                if (err_info) |info| {
-                    info.* = .{
-                        .line = local_err.line + 1,
-                        .column = local_err.column,
-                        .message = local_err.message,
-                    };
-                }
-                return e;
-            };
-            return .{
-                .data = if (parsed == .map) parsed else Value.emptyMap(),
-                .body = clean[closing.body_start..],
-                .body_start_line = closing.body_line,
-                .format = .yaml,
-            };
-        }
-        if (err_info) |info| info.* = .{ .line = 1, .column = 1, .message = "Unterminated YAML front matter (missing closing '---')" };
-        return error.UnterminatedFrontmatter;
+        return extractDelimited(allocator, clean, start_offset, "---", .yaml, err_info);
     }
 
-    // JSON frontmatter starting with `{`
-    // (a body that opens with `{{< shortcode >}}` or `{{ ... }}` is not front matter)
-    if (clean.len > 1 and clean[0] == '{' and clean[1] != '{') {
+    // JSON front matter (skip `{{` shortcodes/templates and non-JSON `{...}`).
+    if (looksLikeJsonFrontmatter(clean)) {
         if (findJsonObjectEnd(clean)) |end_idx| {
             const fm_slice = clean[0..end_idx];
             const parsed = json_value.parse(allocator, fm_slice) catch |e| switch (e) {
@@ -81,7 +37,8 @@ pub fn extract(allocator: std.mem.Allocator, source: []const u8, err_info: ?*Err
                 },
             };
             var body_start = end_idx;
-            var body_line: usize = 1 + countNewlines(fm_slice);
+            var body_line: usize = 1 + std.mem.count(u8, fm_slice, "\n");
+            while (body_start < clean.len and (clean[body_start] == ' ' or clean[body_start] == '\t')) : (body_start += 1) {}
             if (body_start < clean.len and clean[body_start] == '\r') body_start += 1;
             if (body_start < clean.len and clean[body_start] == '\n') {
                 body_start += 1;
@@ -102,6 +59,54 @@ pub fn extract(allocator: std.mem.Allocator, source: []const u8, err_info: ?*Err
         .body_start_line = 1,
         .format = .none,
     };
+}
+
+fn extractDelimited(
+    allocator: std.mem.Allocator,
+    clean: []const u8,
+    start_offset: usize,
+    delim: []const u8,
+    format: Format,
+    err_info: ?*ErrorInfo,
+) !FrontmatterResult {
+    const closing = findClosingDelim(clean, start_offset, delim) orelse {
+        if (err_info) |info| {
+            info.* = .{
+                .line = 1,
+                .column = 1,
+                .message = if (format == .toml)
+                    "Unterminated TOML front matter (missing closing '+++')"
+                else
+                    "Unterminated YAML front matter (missing closing '---')",
+            };
+        }
+        return error.UnterminatedFrontmatter;
+    };
+    const fm_slice = clean[start_offset..closing.content_end];
+    var local_err: ErrorInfo = .{};
+    const parsed = (if (format == .toml) toml.parse(allocator, fm_slice, &local_err) else yaml.parse(allocator, fm_slice, &local_err)) catch |e| {
+        if (err_info) |info| {
+            info.* = .{
+                .line = local_err.line + 1,
+                .column = local_err.column,
+                .message = local_err.message,
+            };
+        }
+        return e;
+    };
+    return .{
+        .data = if (parsed == .map) parsed else Value.emptyMap(),
+        .body = clean[closing.body_start..],
+        .body_start_line = closing.body_line,
+        .format = format,
+    };
+}
+
+fn looksLikeJsonFrontmatter(s: []const u8) bool {
+    if (s.len < 2 or s[0] != '{' or s[1] == '{') return false;
+    var i: usize = 1;
+    while (i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\r' or s[i] == '\n')) : (i += 1) {}
+    return i < s.len and (s[i] == '"' or s[i] == '}');
 }
 
 fn startsWithDelimLine(source: []const u8, delim: []const u8) ?usize {
@@ -125,7 +130,7 @@ fn findClosingDelim(source: []const u8, start: usize, delim: []const u8) ?Closin
     while (pos <= source.len) {
         const nl = std.mem.indexOfScalarPos(u8, source, pos, '\n');
         const line_end = nl orelse source.len;
-        const line = std.mem.trim(u8, std.mem.trimEnd(u8, source[pos..line_end], "\r"), " \t");
+        const line = std.mem.trimEnd(u8, source[pos..line_end], " \t\r");
         if (std.mem.eql(u8, line, delim)) {
             const body_start = if (nl) |idx| idx + 1 else source.len;
             return .{
@@ -160,19 +165,12 @@ fn findJsonObjectEnd(s: []const u8) ?usize {
         } else if (ch == '{') {
             depth += 1;
         } else if (ch == '}') {
+            if (depth == 0) return null;
             depth -= 1;
             if (depth == 0) return i + 1;
         }
     }
     return null;
-}
-
-fn countNewlines(s: []const u8) usize {
-    var count: usize = 0;
-    for (s) |ch| if (ch == '\n') {
-        count += 1;
-    };
-    return count;
 }
 
 test "extract TOML, YAML, JSON, and no frontmatter" {

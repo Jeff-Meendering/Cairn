@@ -2,17 +2,16 @@ const std = @import("std");
 
 pub const TokenKind = enum {
     text,
-    expr_start, // {{
-    expr_end, // }}
-    tag_start, // {%
-    tag_end, // %}
+    expr_start,
+    expr_end,
+    tag_start,
+    tag_end,
 
     ident,
     string,
     int_lit,
     float_lit,
 
-    // Keywords inside {{ }} and {% %}
     kw_if,
     kw_elif,
     kw_else,
@@ -35,31 +34,59 @@ pub const TokenKind = enum {
     kw_false,
     kw_null,
 
-    // Punctuation & operators
-    dot, // .
-    comma, // ,
-    colon, // :
-    pipe, // |
-    lparen, // (
-    rparen, // )
-    lbracket, // [
-    rbracket, // ]
-    assign, // =
-    eq, // ==
-    neq, // !=
-    lt, // <
-    lte, // <=
-    gt, // >
-    gte, // >=
-    plus, // +
-    minus, // -
-    star, // *
-    slash, // /
-    percent, // %
-    tilde, // ~
+    dot,
+    comma,
+    pipe,
+    lparen,
+    rparen,
+    lbracket,
+    rbracket,
+    assign,
+    eq,
+    neq,
+    lt,
+    lte,
+    gt,
+    gte,
+    plus,
+    minus,
+    star,
+    slash,
+    percent,
+    tilde,
 
     eof,
+
+    pub fn isKeyword(self: TokenKind) bool {
+        return @intFromEnum(self) >= @intFromEnum(TokenKind.kw_if) and
+            @intFromEnum(self) <= @intFromEnum(TokenKind.kw_null);
+    }
 };
+
+const keyword_map = std.StaticStringMap(TokenKind).initComptime(.{
+    .{ "if", .kw_if },
+    .{ "elif", .kw_elif },
+    .{ "else", .kw_else },
+    .{ "endif", .kw_endif },
+    .{ "for", .kw_for },
+    .{ "in", .kw_in },
+    .{ "endfor", .kw_endfor },
+    .{ "block", .kw_block },
+    .{ "endblock", .kw_endblock },
+    .{ "extends", .kw_extends },
+    .{ "include", .kw_include },
+    .{ "with", .kw_with },
+    .{ "set", .kw_set },
+    .{ "macro", .kw_macro },
+    .{ "endmacro", .kw_endmacro },
+    .{ "and", .kw_and },
+    .{ "or", .kw_or },
+    .{ "not", .kw_not },
+    .{ "true", .kw_true },
+    .{ "false", .kw_false },
+    .{ "null", .kw_null },
+    .{ "none", .kw_null },
+});
 
 pub const Token = struct {
     kind: TokenKind,
@@ -136,19 +163,21 @@ const Lexer = struct {
         return std.mem.startsWith(u8, self.src[self.pos..], s);
     }
 
-    fn trimTrailingWhitespaceOnLastText(self: *Lexer) void {
-        if (self.tokens.items.len == 0) return;
+    fn trimTrailingWhitespaceOnLastText(self: *Lexer, prev_was_text: bool) void {
+        if (!prev_was_text or self.tokens.items.len == 0) return;
         const last = &self.tokens.items[self.tokens.items.len - 1];
         if (last.kind == .text) {
             last.lexeme = std.mem.trimEnd(u8, last.lexeme, " \t\r\n");
+            if (last.lexeme.len == 0) _ = self.tokens.pop();
         }
     }
 
     fn run(self: *Lexer) LexError![]Token {
+        errdefer self.tokens.deinit(self.allocator);
         var trim_next_text = false;
+        var prev_was_text = false;
 
         while (self.pos < self.src.len) {
-            // Look for next {{ , {% , or {#
             const text_start = self.pos;
             const text_line = self.line;
             const text_col = self.col;
@@ -174,6 +203,9 @@ const Lexer = struct {
                         .line = text_line,
                         .col = text_col,
                     });
+                    prev_was_text = true;
+                } else {
+                    prev_was_text = false;
                 }
             } else if (trim_next_text) {
                 trim_next_text = false;
@@ -189,8 +221,9 @@ const Lexer = struct {
                 _ = self.advance();
                 if (self.peek() == '-') {
                     _ = self.advance();
-                    self.trimTrailingWhitespaceOnLastText();
+                    self.trimTrailingWhitespaceOnLastText(prev_was_text);
                 }
+                prev_was_text = false;
                 var closed = false;
                 while (self.pos < self.src.len) {
                     if (self.startsWith("-#}")) {
@@ -218,8 +251,9 @@ const Lexer = struct {
                 _ = self.advance();
                 if (self.peek() == '-') {
                     _ = self.advance();
-                    self.trimTrailingWhitespaceOnLastText();
+                    self.trimTrailingWhitespaceOnLastText(prev_was_text);
                 }
+                prev_was_text = false;
                 try self.tokens.append(self.allocator, .{
                     .kind = .expr_start,
                     .lexeme = "{{",
@@ -235,9 +269,9 @@ const Lexer = struct {
                 _ = self.advance();
                 if (self.peek() == '-') {
                     _ = self.advance();
-                    self.trimTrailingWhitespaceOnLastText();
+                    self.trimTrailingWhitespaceOnLastText(prev_was_text);
                 }
-                // Check for {% raw %} ... {% endraw %}
+                prev_was_text = false;
                 if (self.isRawTag()) {
                     trim_next_text = try self.consumeRawBlock(open_line, open_col);
                     continue;
@@ -264,20 +298,21 @@ const Lexer = struct {
 
     fn isRawTag(self: *const Lexer) bool {
         var i = self.pos;
-        while (i < self.src.len and (self.src[i] == ' ' or self.src[i] == '\t')) : (i += 1) {}
+        while (i < self.src.len and std.ascii.isWhitespace(self.src[i])) : (i += 1) {}
         if (!std.mem.startsWith(u8, self.src[i..], "raw")) return false;
         i += 3;
-        while (i < self.src.len and (self.src[i] == ' ' or self.src[i] == '\t')) : (i += 1) {}
+        while (i < self.src.len and std.ascii.isWhitespace(self.src[i])) : (i += 1) {}
         return std.mem.startsWith(u8, self.src[i..], "%}") or std.mem.startsWith(u8, self.src[i..], "-%}");
     }
 
     fn consumeRawBlock(self: *Lexer, open_line: usize, open_col: usize) LexError!bool {
-        // Advance past closing %} of raw tag
+        var trim_start = false;
         while (self.pos < self.src.len) {
             if (self.startsWith("-%}")) {
                 _ = self.advance();
                 _ = self.advance();
                 _ = self.advance();
+                trim_start = true;
                 break;
             }
             if (self.startsWith("%}")) {
@@ -293,14 +328,17 @@ const Lexer = struct {
         while (self.pos < self.src.len) {
             if (self.startsWith("{%")) {
                 var j = self.pos + 2;
-                if (j < self.src.len and self.src[j] == '-') j += 1;
-                while (j < self.src.len and (self.src[j] == ' ' or self.src[j] == '\t')) : (j += 1) {}
+                const trim_end = j < self.src.len and self.src[j] == '-';
+                if (trim_end) j += 1;
+                while (j < self.src.len and std.ascii.isWhitespace(self.src[j])) : (j += 1) {}
                 if (std.mem.startsWith(u8, self.src[j..], "endraw")) {
                     j += 6;
-                    while (j < self.src.len and (self.src[j] == ' ' or self.src[j] == '\t')) : (j += 1) {}
+                    while (j < self.src.len and std.ascii.isWhitespace(self.src[j])) : (j += 1) {}
                     const trim_after = std.mem.startsWith(u8, self.src[j..], "-%}");
                     if (trim_after or std.mem.startsWith(u8, self.src[j..], "%}")) {
-                        const raw_slice = self.src[raw_start..self.pos];
+                        var raw_slice = self.src[raw_start..self.pos];
+                        if (trim_start) raw_slice = std.mem.trimStart(u8, raw_slice, " \t\r\n");
+                        if (trim_end) raw_slice = std.mem.trimEnd(u8, raw_slice, " \t\r\n");
                         if (raw_slice.len > 0) {
                             try self.tokens.append(self.allocator, .{
                                 .kind = .text,
@@ -322,7 +360,6 @@ const Lexer = struct {
 
     fn lexCode(self: *Lexer, close_delim: []const u8, close_kind: TokenKind, open_line: usize, open_col: usize) LexError!bool {
         while (self.pos < self.src.len) {
-            // Skip whitespace
             while (self.peek()) |ch| {
                 if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') {
                     _ = self.advance();
@@ -333,7 +370,6 @@ const Lexer = struct {
             const tok_line = self.line;
             const tok_col = self.col;
 
-            // Check whitespace-trimming close: -}} or -%}
             if (self.peek() == '-' and self.pos + 1 + close_delim.len <= self.src.len and
                 std.mem.eql(u8, self.src[self.pos + 1 .. self.pos + 1 + close_delim.len], close_delim))
             {
@@ -374,29 +410,18 @@ const Lexer = struct {
                 continue;
             }
 
-            // Two-char operators
-            if (self.startsWith("==")) {
+            const two_char: ?TokenKind = if (self.peekAt(1) == '=') switch (ch) {
+                '=' => .eq,
+                '!' => .neq,
+                '<' => .lte,
+                '>' => .gte,
+                else => null,
+            } else null;
+            if (two_char) |kind| {
+                const op_start = self.pos;
                 _ = self.advance();
                 _ = self.advance();
-                try self.tokens.append(self.allocator, .{ .kind = .eq, .lexeme = "==", .line = tok_line, .col = tok_col });
-                continue;
-            }
-            if (self.startsWith("!=")) {
-                _ = self.advance();
-                _ = self.advance();
-                try self.tokens.append(self.allocator, .{ .kind = .neq, .lexeme = "!=", .line = tok_line, .col = tok_col });
-                continue;
-            }
-            if (self.startsWith("<=")) {
-                _ = self.advance();
-                _ = self.advance();
-                try self.tokens.append(self.allocator, .{ .kind = .lte, .lexeme = "<=", .line = tok_line, .col = tok_col });
-                continue;
-            }
-            if (self.startsWith(">=")) {
-                _ = self.advance();
-                _ = self.advance();
-                try self.tokens.append(self.allocator, .{ .kind = .gte, .lexeme = ">=", .line = tok_line, .col = tok_col });
+                try self.tokens.append(self.allocator, .{ .kind = kind, .lexeme = self.src[op_start..self.pos], .line = tok_line, .col = tok_col });
                 continue;
             }
 
@@ -404,7 +429,6 @@ const Lexer = struct {
             const kind: TokenKind = switch (ch) {
                 '.' => .dot,
                 ',' => .comma,
-                ':' => .colon,
                 '|' => .pipe,
                 '(' => .lparen,
                 ')' => .rparen,
@@ -432,7 +456,7 @@ const Lexer = struct {
     }
 
     fn lexString(self: *Lexer, quote: u8, start_line: usize, start_col: usize) LexError![]const u8 {
-        _ = self.advance(); // opening quote
+        _ = self.advance();
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
         while (self.peek()) |ch| {
@@ -487,53 +511,8 @@ const Lexer = struct {
             } else break;
         }
         const word = self.src[start..self.pos];
-        const kind: TokenKind = if (std.mem.eql(u8, word, "if"))
-            .kw_if
-        else if (std.mem.eql(u8, word, "elif"))
-            .kw_elif
-        else if (std.mem.eql(u8, word, "else"))
-            .kw_else
-        else if (std.mem.eql(u8, word, "endif"))
-            .kw_endif
-        else if (std.mem.eql(u8, word, "for"))
-            .kw_for
-        else if (std.mem.eql(u8, word, "in"))
-            .kw_in
-        else if (std.mem.eql(u8, word, "endfor"))
-            .kw_endfor
-        else if (std.mem.eql(u8, word, "block"))
-            .kw_block
-        else if (std.mem.eql(u8, word, "endblock"))
-            .kw_endblock
-        else if (std.mem.eql(u8, word, "extends"))
-            .kw_extends
-        else if (std.mem.eql(u8, word, "include"))
-            .kw_include
-        else if (std.mem.eql(u8, word, "with"))
-            .kw_with
-        else if (std.mem.eql(u8, word, "set"))
-            .kw_set
-        else if (std.mem.eql(u8, word, "macro"))
-            .kw_macro
-        else if (std.mem.eql(u8, word, "endmacro"))
-            .kw_endmacro
-        else if (std.mem.eql(u8, word, "and"))
-            .kw_and
-        else if (std.mem.eql(u8, word, "or"))
-            .kw_or
-        else if (std.mem.eql(u8, word, "not"))
-            .kw_not
-        else if (std.mem.eql(u8, word, "true"))
-            .kw_true
-        else if (std.mem.eql(u8, word, "false"))
-            .kw_false
-        else if (std.mem.eql(u8, word, "null") or std.mem.eql(u8, word, "none"))
-            .kw_null
-        else
-            .ident;
-
         try self.tokens.append(self.allocator, .{
-            .kind = kind,
+            .kind = keyword_map.get(word) orelse .ident,
             .lexeme = word,
             .line = tok_line,
             .col = tok_col,

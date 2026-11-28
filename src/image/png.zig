@@ -1,9 +1,3 @@
-//! PNG: decoder for every colour type and bit depth (16-bit is reduced to 8),
-//! palettes, tRNS and Adam7, and an 8-bit gray / RGB / RGBA encoder.
-//!
-//! Inflate is implemented here rather than taken from `std.compress.flate`:
-//! decoding straight into the exactly-sized scanline buffer is faster, and
-//! the 0.16 std decompressor can hit a safety check on truncated streams.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
@@ -21,16 +15,12 @@ pub fn isPng(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, signature);
 }
 
-/// Width and height from the IHDR chunk.
 pub fn probe(bytes: []const u8) ?[2]u32 {
     if (bytes.len < 33 or !isPng(bytes) or be32(bytes, 8) != 13 or !std.mem.eql(u8, bytes[12..16], "IHDR")) return null;
     return .{ be32(bytes, 16), be32(bytes, 20) };
 }
 
-// ───────────────────────────── inflate ─────────────────────────────
-
 const HuffTable = struct {
-    /// `(length << 9) | symbol` indexed by the next 9 stream bits; 0 = longer code.
     fast: [512]u16,
     counts: [16]u16,
     symbols: [288]u16,
@@ -45,7 +35,7 @@ const HuffTable = struct {
         var total: u16 = 0;
         for (1..16) |l| {
             left = left * 2 - t.counts[l];
-            if (left < 0) return error.InvalidImage; // oversubscribed
+            if (left < 0) return error.InvalidImage;
             offs[l] = total;
             total += t.counts[l];
         }
@@ -73,7 +63,6 @@ const HuffTable = struct {
         return e & 511;
     }
 
-    /// Canonical decode one bit at a time, for codes longer than 9 bits.
     fn decodeSlow(t: *const HuffTable, s: *Inflate) Error!u32 {
         var code: i32 = 0;
         var first: i32 = 0;
@@ -99,8 +88,6 @@ const dist_base = [30]u16{ 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
 const dist_extra = [30]u8{ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 const clen_order = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
 
-/// LSB-first bit reader. Reading past the end yields zeros and drives
-/// `count` negative, which every loop checks before trusting what it read.
 const Inflate = struct {
     src: []const u8,
     pos: usize,
@@ -136,14 +123,14 @@ const Inflate = struct {
         const hlit = s.bits(5) + 257;
         const hdist = s.bits(5) + 1;
         const hclen = s.bits(4) + 4;
-        if (hlit > 286 or hdist > 30) return error.InvalidImage;
+        if (hlit > 286 or hdist > 32) return error.InvalidImage;
         var clens: [19]u8 = @splat(0);
         for (clen_order[0..hclen]) |slot| {
             s.refill();
             clens[slot] = @intCast(s.bits(3));
         }
-        try lit.build(&clens); // borrowed as the code-length table for now
-        var lens: [286 + 30]u8 = undefined;
+        try lit.build(&clens);
+        var lens: [286 + 32]u8 = undefined;
         var n: usize = 0;
         while (n < hlit + hdist) {
             s.refill();
@@ -166,12 +153,11 @@ const Inflate = struct {
             @memset(lens[n..][0..repeat], fill);
             n += repeat;
         }
-        if (lens[256] == 0) return error.InvalidImage; // no end-of-block code
+        if (lens[256] == 0) return error.InvalidImage;
         try lit.build(lens[0..hlit]);
         try dist.build(lens[hlit..][0..hdist]);
     }
 
-    /// Decodes one block's symbols. Returns once the block ends or `dst` is full.
     fn block(s: *Inflate, lit: *const HuffTable, dist: *const HuffTable, dst: []u8, start: usize) Error!usize {
         var out = start;
         while (out < dst.len) {
@@ -194,8 +180,8 @@ const Inflate = struct {
             const n = @min(len, dst.len - out);
             if (distance >= n) {
                 @memcpy(dst[out..][0..n], dst[out - distance ..][0..n]);
-            } else for (dst[out..][0..n], dst[out - distance ..][0..n]) |*d, v| {
-                d.* = v;
+            } else for (0..n) |i| {
+                dst[out + i] = dst[out - distance + i];
             }
             out += n;
         }
@@ -203,10 +189,9 @@ const Inflate = struct {
     }
 };
 
-/// Inflates a zlib stream that must produce at least `dst.len` bytes; anything
-/// after that is ignored. The Adler-32 trailer is not checked.
 fn inflate(src: []const u8, dst: []u8) Error!void {
-    if (src.len < 2 or src[0] & 0x0F != 8 or src[1] & 0x20 != 0) return error.InvalidImage;
+    if (src.len < 2 or src[0] & 0x0F != 8 or (src[0] >> 4) > 7 or src[1] & 0x20 != 0) return error.InvalidImage;
+    if (((@as(u16, src[0]) << 8) | src[1]) % 31 != 0) return error.InvalidImage;
     var s: Inflate = .{ .src = src, .pos = 2 };
     var lit: HuffTable = undefined;
     var dist: HuffTable = undefined;
@@ -218,7 +203,6 @@ fn inflate(src: []const u8, dst: []u8) Error!void {
         if (s.count < 0) return error.InvalidImage;
         switch (kind) {
             0 => {
-                // Stored: return whole buffered bytes to the input and copy.
                 s.pos -= @intCast(s.count >> 3);
                 s.acc = 0;
                 s.count = 0;
@@ -248,13 +232,10 @@ fn inflate(src: []const u8, dst: []u8) Error!void {
             },
             else => return error.InvalidImage,
         }
-        if (final != 0 and out < dst.len) return error.InvalidImage; // stream ended early
+        if (final != 0 and out < dst.len) return error.InvalidImage;
     }
 }
 
-// ───────────────────────────── decoder ─────────────────────────────
-
-/// Adam7 passes as x origin, y origin, x step, y step.
 const adam7 = [7][4]u8{ .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 }, .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 } };
 
 const Layout = struct {
@@ -266,8 +247,8 @@ const Layout = struct {
     key: [3]u16 = @splat(0),
     palette: [256][4]u8 = @splat(.{ 0, 0, 0, 255 }),
 
-    fn rowBytes(l: *const Layout, width: usize) usize {
-        return (width * l.samples * l.depth + 7) / 8;
+    fn rowBytes(layout: *const Layout, width: usize) usize {
+        return (width * layout.samples * layout.depth + 7) / 8;
     }
 };
 
@@ -286,7 +267,7 @@ pub fn decode(gpa: Allocator, bytes: []const u8) Error!Image {
     };
     if (!depth_ok or bytes[26] != 0 or bytes[27] != 0 or bytes[28] > 1) return error.InvalidImage;
     const interlaced = bytes[28] == 1;
-    var l: Layout = .{ .color = color, .depth = depth, .samples = switch (color) {
+    var layout: Layout = .{ .color = color, .depth = depth, .samples = switch (color) {
         0, 3 => 1,
         2 => 3,
         4 => 2,
@@ -307,77 +288,75 @@ pub fn decode(gpa: Allocator, bytes: []const u8) Error!Image {
         if (std.mem.eql(u8, kind, "IDAT")) {
             try idat.appendSlice(gpa, data);
         } else if (std.mem.eql(u8, kind, "PLTE")) {
-            if (len % 3 != 0 or len > 768) return error.InvalidImage;
-            for (0..len / 3) |i| l.palette[i][0..3].* = data[i * 3 ..][0..3].*;
+            if (len == 0 or len % 3 != 0 or len > 768) return error.InvalidImage;
+            for (0..len / 3) |i| layout.palette[i][0..3].* = data[i * 3 ..][0..3].*;
             has_palette = true;
         } else if (std.mem.eql(u8, kind, "tRNS")) {
             if (color == 3) {
-                for (data[0..@min(len, 256)], 0..) |a, i| l.palette[i][3] = a;
+                for (data[0..@min(len, 256)], 0..) |a, i| layout.palette[i][3] = a;
                 has_trns = true;
             } else if ((color == 0 and len >= 2) or (color == 2 and len >= 6)) {
-                for (0..l.samples) |i| l.key[i] = std.mem.readInt(u16, data[i * 2 ..][0..2], .big);
-                l.has_key = true;
+                for (0..layout.samples) |i| layout.key[i] = std.mem.readInt(u16, data[i * 2 ..][0..2], .big);
+                layout.has_key = true;
                 has_trns = true;
             }
         } else if (std.mem.eql(u8, kind, "acTL")) {
-            return error.Unsupported; // animated: flattening it to one frame would lose the animation
+            return error.Unsupported;
         } else if (std.mem.eql(u8, kind, "IEND")) break;
     }
     if (idat.items.len == 0 or (color == 3 and !has_palette)) return error.InvalidImage;
-    if (!has_trns and color != 4 and color != 6) l.out_channels = if (color == 0) 1 else 3;
+    if (!has_trns and color != 4 and color != 6) layout.out_channels = if (color == 0) 1 else 3;
 
-    // Size of the filtered scanline stream, pass by pass when interlaced.
-    var raw_len: usize = h * (1 + l.rowBytes(w));
+    var raw_len: usize = h * (1 + layout.rowBytes(w));
     if (interlaced) {
         raw_len = 0;
         for (adam7) |p| {
             const pw = (w + p[2] - 1 - p[0]) / p[2];
             const ph = (h + p[3] - 1 - p[1]) / p[3];
-            if (pw != 0) raw_len += ph * (1 + l.rowBytes(pw));
+            if (pw != 0) raw_len += ph * (1 + layout.rowBytes(pw));
         }
     }
-    // Deflate cannot expand by more than about 1032:1, so a tiny file may not
-    // claim (and make us allocate) a huge image.
+    // Deflate's maximum expansion ratio is ~1032:1.
     if (raw_len / 1032 > idat.items.len) return error.InvalidImage;
     const raw = try gpa.alloc(u8, raw_len);
     defer gpa.free(raw);
     try inflate(idat.items, raw);
     idat.clearAndFree(gpa);
 
-    const oc: usize = l.out_channels;
-    const pixels = try gpa.alloc(u8, w * h * oc);
+    const out_channels: usize = layout.out_channels;
+    const pixels = try gpa.alloc(u8, w * h * out_channels);
     errdefer gpa.free(pixels);
-    const bpp = @max(1, @as(usize, l.samples) * depth / 8);
+    const bpp = @max(1, @as(usize, layout.samples) * depth / 8);
     if (!interlaced) {
         var prev: ?[]const u8 = null;
         for (0..h) |y| {
-            const line = raw[y * (1 + l.rowBytes(w)) ..][0 .. 1 + l.rowBytes(w)];
+            const line = raw[y * (1 + layout.rowBytes(w)) ..][0 .. 1 + layout.rowBytes(w)];
             try unfilter(line[0], line[1..], prev, bpp);
-            convertRow(&l, line[1..], w, pixels[y * w * oc ..][0 .. w * oc]);
+            convertRow(&layout, line[1..], w, pixels[y * w * out_channels ..][0 .. w * out_channels]);
             prev = line[1..];
         }
-        return .{ .width = dims[0], .height = dims[1], .channels = l.out_channels, .pixels = pixels };
+        return .{ .width = dims[0], .height = dims[1], .channels = layout.out_channels, .pixels = pixels };
     }
-    const tmp = try gpa.alloc(u8, w * oc);
+    const tmp = try gpa.alloc(u8, w * out_channels);
     defer gpa.free(tmp);
     var at: usize = 0;
     for (adam7) |p| {
         const pw = (w + p[2] - 1 - p[0]) / p[2];
         const ph = (h + p[3] - 1 - p[1]) / p[3];
         if (pw == 0) continue;
-        const line_len = 1 + l.rowBytes(pw);
+        const line_len = 1 + layout.rowBytes(pw);
         var prev: ?[]const u8 = null;
         for (0..ph) |py| {
             const line = raw[at..][0..line_len];
             at += line_len;
             try unfilter(line[0], line[1..], prev, bpp);
             prev = line[1..];
-            convertRow(&l, line[1..], pw, tmp[0 .. pw * oc]);
-            const dst = pixels[(p[1] + py * p[3]) * w * oc ..][0 .. w * oc];
-            for (0..pw) |px| @memcpy(dst[(p[0] + px * p[2]) * oc ..][0..oc], tmp[px * oc ..][0..oc]);
+            convertRow(&layout, line[1..], pw, tmp[0 .. pw * out_channels]);
+            const dst = pixels[(p[1] + py * p[3]) * w * out_channels ..][0 .. w * out_channels];
+            for (0..pw) |px| @memcpy(dst[(p[0] + px * p[2]) * out_channels ..][0..out_channels], tmp[px * out_channels ..][0..out_channels]);
         }
     }
-    return .{ .width = dims[0], .height = dims[1], .channels = l.out_channels, .pixels = pixels };
+    return .{ .width = dims[0], .height = dims[1], .channels = layout.out_channels, .pixels = pixels };
 }
 
 inline fn paeth(a: u8, b: u8, c: u8) u8 {
@@ -388,7 +367,6 @@ inline fn paeth(a: u8, b: u8, c: u8) u8 {
     return if (pa <= pb and pa <= pc) a else if (pb <= pc) b else c;
 }
 
-/// Reverses a scanline filter in place. A missing previous row counts as zeros.
 fn unfilter(kind: u8, row: []u8, prev: ?[]const u8, bpp: usize) Error!void {
     const n = row.len;
     switch (kind) {
@@ -416,15 +394,14 @@ fn unfilter(kind: u8, row: []u8, prev: ?[]const u8, bpp: usize) Error!void {
     }
 }
 
-/// Expands `width` pixels of an unfiltered scanline to 8-bit gray/RGB/RGBA.
-fn convertRow(l: *const Layout, row: []const u8, width: usize, dst: []u8) void {
-    if (l.depth == 8 and l.out_channels == l.samples and l.color != 3) {
+fn convertRow(layout: *const Layout, row: []const u8, width: usize, dst: []u8) void {
+    if (layout.depth == 8 and layout.out_channels == layout.samples and layout.color != 3) {
         @memcpy(dst, row[0..dst.len]);
         return;
     }
-    const oc: usize = l.out_channels;
-    const depth: usize = l.depth;
-    const scale: u16 = switch (l.depth) {
+    const out_channels: usize = layout.out_channels;
+    const depth: usize = layout.depth;
+    const scale: u16 = switch (layout.depth) {
         1 => 255,
         2 => 85,
         4 => 17,
@@ -433,27 +410,25 @@ fn convertRow(l: *const Layout, row: []const u8, width: usize, dst: []u8) void {
     for (0..width) |x| {
         var s: [4]u16 = undefined;
         var v: [4]u8 = undefined;
-        for (0..l.samples) |k| {
-            const i = x * l.samples + k;
-            s[k] = switch (l.depth) {
+        for (0..layout.samples) |k| {
+            const i = x * layout.samples + k;
+            s[k] = switch (layout.depth) {
                 16 => std.mem.readInt(u16, row[i * 2 ..][0..2], .big),
                 8 => row[i],
                 else => (row[i * depth / 8] >> @intCast(8 - depth - (i * depth) % 8)) & ((@as(u8, 1) << @intCast(depth)) - 1),
             };
-            v[k] = if (l.depth == 16) @intCast(s[k] >> 8) else @intCast(s[k] * scale);
+            v[k] = if (layout.depth == 16) @intCast(s[k] >> 8) else @intCast(s[k] * scale);
         }
-        const px: [4]u8 = switch (l.color) {
-            0 => .{ v[0], v[0], v[0], if (l.has_key and s[0] == l.key[0]) 0 else 255 },
-            2 => .{ v[0], v[1], v[2], if (l.has_key and s[0] == l.key[0] and s[1] == l.key[1] and s[2] == l.key[2]) 0 else 255 },
-            3 => l.palette[s[0] & 255],
+        const px: [4]u8 = switch (layout.color) {
+            0 => .{ v[0], v[0], v[0], if (layout.has_key and s[0] == layout.key[0]) 0 else 255 },
+            2 => .{ v[0], v[1], v[2], if (layout.has_key and s[0] == layout.key[0] and s[1] == layout.key[1] and s[2] == layout.key[2]) 0 else 255 },
+            3 => layout.palette[s[0] & 255],
             4 => .{ v[0], v[0], v[0], v[1] },
             else => v,
         };
-        if (oc == 1) dst[x] = px[0] else @memcpy(dst[x * oc ..][0..oc], px[0..oc]);
+        if (out_channels == 1) dst[x] = px[0] else @memcpy(dst[x * out_channels ..][0..out_channels], px[0..out_channels]);
     }
 }
-
-// ───────────────────────────── encoder ─────────────────────────────
 
 fn putChunk(out: *std.ArrayList(u8), gpa: Allocator, kind: *const [4]u8, data: []const u8) Error!void {
     try out.ensureUnusedCapacity(gpa, data.len + 12);
@@ -469,8 +444,6 @@ fn putChunk(out: *std.ArrayList(u8), gpa: Allocator, kind: *const [4]u8, data: [
     out.appendSliceAssumeCapacity(&word);
 }
 
-/// Applies filter `kind` to `cur` (with `up` the previous row or zeros) into
-/// `out` and returns the sum of absolute residuals, the usual cost heuristic.
 fn filterRow(kind: u8, out: []u8, cur: []const u8, up: []const u8, bpp: usize) u32 {
     for (0..bpp) |i| out[i] = switch (kind) {
         2, 4 => cur[i] -% up[i],
@@ -499,13 +472,12 @@ fn filterRow(kind: u8, out: []u8, cur: []const u8, up: []const u8, bpp: usize) u
     return cost;
 }
 
-/// Encodes 8-bit gray, RGB or RGBA. When `color_from` is a PNG, its colour
-/// space chunks (iCCP, sRGB, gAMA, cHRM) are carried over.
 pub fn encode(gpa: Allocator, img: Image, color_from: ?[]const u8) Error![]u8 {
+    try image.checkDims(img.width, img.height);
     const w: usize = img.width;
     const h: usize = img.height;
     const bpp: usize = img.channels;
-    if (w == 0 or h == 0 or (bpp != 1 and bpp != 3 and bpp != 4) or img.pixels.len < w * h * bpp) return error.InvalidImage;
+    if ((bpp != 1 and bpp != 3 and bpp != 4) or img.pixels.len < w * h * bpp) return error.InvalidImage;
     const row_len = w * bpp;
 
     var zdata: std.Io.Writer.Allocating = try .initCapacity(gpa, 4096 + (h * row_len) / 3);
@@ -513,7 +485,6 @@ pub fn encode(gpa: Allocator, img: Image, color_from: ?[]const u8) Error![]u8 {
     const State = struct { compress: flate.Compress, window: [flate.max_window_len]u8 };
     const state = try gpa.create(State);
     defer gpa.destroy(state);
-    // candidates: the best filtered line so far, a trial line, and a zero row.
     const scratch = try gpa.alloc(u8, 2 * (row_len + 1) + row_len);
     defer gpa.free(scratch);
     var best = scratch[0 .. row_len + 1];

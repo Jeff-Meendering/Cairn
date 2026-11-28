@@ -1,6 +1,3 @@
-//! Deterministic smoke-fuzzing: feed structured noise to every parser and
-//! renderer. The only assertion is that nothing crashes, hangs, or leaks —
-//! user content must never be able to take the build down.
 const std = @import("std");
 const markdown = @import("markdown/markdown.zig");
 const highlighter = @import("markdown/highlighter.zig");
@@ -12,7 +9,6 @@ const yaml = @import("yaml.zig");
 const outputs = @import("outputs.zig");
 const value_mod = @import("value.zig");
 
-/// Fragments that exercise parser edge cases far more often than uniform noise would.
 const markdown_atoms = [_][]const u8{
     "*",    "**",        "_",     "__",                  "`",       "```",      "~~~",       "~~",         "[",      "]",
     "(",    ")",         "![",    "](",                  "<",       ">",        "&",         "&amp;",      "\\",     "\n",
@@ -24,6 +20,20 @@ const markdown_atoms = [_][]const u8{
     "日本",
     "\x00", "\x000\x00", "\r\n",  "<pre>",               "</pre>",  "<script>", "</script>", "!",          "#",      "+ ",
     "1) ",  "  \n",      "x_y_z", "https://a.b/c?d=e&f", "<a@b.c>",
+};
+
+const commonmark_atoms = [_][]const u8{
+    "  ",         "   ",         "\t- ",          "* ",            "+ ",          "2. ",   "10) ",        "-\n",     "> > ",      ">\t",
+    "***",        "___",         "* * *",         "- - -",         "=",           "-",     "#",           "###### ", "####### ",  " #\n",
+    "```zig\n",   "````",        "~~~~\n",        "`` ` ``",       "<a b=\"c\">", "</a>",  "<b>",         "<br/>",   "<?x",       "?>",
+    "<!X",        "<![CDATA[",   "]]>",           "<a:b>",         "<https://x>", "[a]",   "[a][]",       "[a][a]",  "[a]: /u\n", "[a]: </u> \"t\"\n",
+    "[a]: /u 't", "(/u)",        "(<u> (t))",     "(u \"t\")",     "![a]",        "&#35;", "&#x1F600;",   "&nbsp;",  "&bogus;",   "\\*",
+    "\\\n",
+    "ẞ",
+    "£",
+    "\u{a0}",     "|",           "|-|-|\n",       "| a | b |\n",   ":-:",         "\\|",   "[ ] ",        "[x] ",    "[^a]",      "[^a]: n\n",
+    "    c\n",    "\x001\x00\n", "<!--more-->\n", "<!-- more -->", "{#x}",        "://",   "http://a.b)", "\r",      "\n\n\n",    " \n",
+    "x",          "y z",
 };
 
 const template_atoms = [_][]const u8{
@@ -61,19 +71,25 @@ test "markdown, highlighter, minifier and shortcodes survive structured noise" {
     var engine = template.Engine.init(arena.allocator());
     try engine.addTemplate("shortcodes/word.html", "<b>{{ inner }}{{ arg0 }}</b>", null);
     const languages = [_][]const u8{ "zig", "c", "rust", "go", "js", "python", "sh", "html", "css", "json", "toml", "yaml", "sql", "md", "ruby", "lua", "diff", "" };
+    const all_md_atoms = markdown_atoms ++ commonmark_atoms;
 
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     for (0..4000) |round| {
         defer _ = scratch.reset(.retain_capacity);
         const a = scratch.allocator();
-        const src = try generate(random, &buf, std.testing.allocator, &markdown_atoms, 60);
+        const atoms: []const []const u8 = if (round % 3 == 2) &all_md_atoms else &markdown_atoms;
+        const src = try generate(random, &buf, std.testing.allocator, atoms, 60);
 
         const res = try markdown.render(a, src, .{
             .raw_html = round % 2 == 0,
             .summary_length = 1 + round % 80,
             .placeholders = &.{"<i>fragment</i>"},
+            .highlight_code = round % 3 == 0,
         });
+        try std.testing.expect(res.plain_text.len <= src.len + 64 * 16);
+        const strict = try markdown.render(a, src, .{ .strict = true, .raw_html = round % 4 != 0 });
+        try std.testing.expect(std.mem.indexOfScalar(u8, strict.html, 0) == null);
         _ = try outputs.minifyHtml(a, res.html);
         _ = try outputs.minifyHtml(a, src);
         _ = try highlighter.highlight(a, src, languages[round % languages.len]);
@@ -97,7 +113,10 @@ test "template lexer, parser and evaluator survive structured noise" {
 
         var engine = template.Engine.init(a);
         var info: template.ErrorInfo = .{};
-        engine.addTemplate("t.html", src, &info) catch continue;
+        engine.addTemplate("t.html", src, &info) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
 
         var ctx = value_mod.Value.emptyMap();
         var items = value_mod.Value.emptyList();
@@ -105,8 +124,10 @@ test "template lexer, parser and evaluator survive structured noise" {
         try items.list.append(a, .{ .string = "s" });
         try ctx.put(a, "items", items);
         try ctx.put(a, "x", .{ .string = "<x>" });
-        // Rendering may legitimately fail (unknown filter, missing include, ...); it must not crash.
-        _ = engine.render(a, "t.html", ctx, &info) catch continue;
+        _ = engine.render(a, "t.html", ctx, &info) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
     }
 }
 
