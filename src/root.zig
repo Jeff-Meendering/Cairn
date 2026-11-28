@@ -1,26 +1,52 @@
+pub const version = "0.5.0";
+
+pub const value = @import("value.zig");
+pub const Value = value.Value;
+pub const Date = value.Date;
+pub const toml = @import("toml.zig");
+pub const yaml = @import("yaml.zig");
+pub const json_value = @import("json_value.zig");
+pub const frontmatter = @import("frontmatter.zig");
 pub const Config = @import("config.zig").Config;
 pub const Diagnostics = @import("diagnostics.zig").Diagnostics;
-pub const BuildOptions = @import("site.zig").BuildOptions;
-pub const BuildSummary = @import("site.zig").BuildSummary;
-pub const buildSite = @import("site.zig").buildSite;
-pub const runDevServer = @import("server.zig").run;
-pub const Manifest = @import("incremental.zig").Manifest;
-
-pub const default_css = @embedFile("theme/style.css");
-pub const default_page_template = @embedFile("theme/page.html");
-pub const default_highlight_js = @embedFile("theme/highlight.js");
-
-pub const version = "0.4.0";
+pub const fsutil = @import("fsutil.zig");
+pub const paths = @import("paths.zig");
+pub const slug = @import("slug.zig");
+pub const incremental = @import("incremental.zig");
+pub const Manifest = incremental.Manifest;
+pub const defaults = @import("defaults.zig");
+pub const layouts = @import("layouts.zig");
+pub const content = @import("content.zig");
+pub const outputs = @import("outputs.zig");
+pub const site = @import("site.zig");
+pub const scaffold = @import("scaffold.zig");
+pub const template = @import("template/engine.zig");
+pub const markdown = @import("markdown/markdown.zig");
+pub const shortcode = @import("markdown/shortcode.zig");
+pub const highlighter = @import("markdown/highlighter.zig");
+pub const BuildOptions = site.BuildOptions;
+pub const BuildSummary = site.BuildSummary;
+pub const buildSite = site.buildSite;
+pub const server = @import("server.zig");
+pub const runDevServer = server.run;
 
 test {
-    _ = @import("slug.zig");
-    _ = @import("parser.zig");
-    _ = @import("paths.zig");
-    _ = @import("renderer.zig");
-    _ = @import("server.zig");
+    _ = @import("value.zig");
+    _ = @import("toml.zig");
+    _ = @import("yaml.zig");
+    _ = @import("json_value.zig");
+    _ = @import("frontmatter.zig");
     _ = @import("config.zig");
+    _ = @import("slug.zig");
+    _ = @import("paths.zig");
     _ = @import("incremental.zig");
-    _ = @import("template.zig");
+    _ = @import("template/engine.zig");
+    _ = @import("markdown/highlighter.zig");
+    _ = @import("markdown/shortcode.zig");
+    _ = @import("markdown/markdown.zig");
+    _ = @import("layouts.zig");
+    _ = @import("outputs.zig");
     _ = @import("site.zig");
-    _ = @import("resolver.zig");
+    _ = @import("scaffold.zig");
+    _ = @import("server.zig");
 }

@@ -1,0 +1,39 @@
+{% extends "baseof.html" %}
+{% block main %}
+<div class="content-layout">
+  <article class="post">
+    <header>
+      <p class="meta"><a href="/blog/">&larr; Back to Blog</a></p>
+      <h1>{{ page.title }}</h1>
+      <div class="post-meta">
+        {% if page.date %}<time datetime="{{ page.date | date('%Y-%m-%d') }}">{{ page.date | date('%B %e, %Y') }}</time>{% endif %}
+        {% if page.params.author_key %}
+          {% set author = site.data.authors[page.params.author_key] %}
+          {% if author %}<span>By {{ author.name }} ({{ author.role }})</span>{% endif %}
+        {% endif %}
+        {% if page.reading_time > 0 %}<span>{{ page.reading_time }} min read</span>{% endif %}
+      </div>
+      {% if page.tags | length > 0 %}
+      <div class="tags">
+        {% for tag in page.tags %}<a class="tag" href="/tags/{{ tag | slugify }}/">#{{ tag }}</a>{% endfor %}
+      </div>
+      {% endif %}
+    </header>
+    <div class="post-body">{{ page.content | safe }}</div>
+    {% if page.prev or page.next %}
+    <nav class="prev-next" aria-label="Adjacent posts">
+      {% if page.prev %}<a class="prev" href="{{ page.prev.url }}"><span class="meta">Previous</span><strong>{{ page.prev.title }}</strong></a>{% else %}<span></span>{% endif %}
+      {% if page.next %}<a class="next" href="{{ page.next.url }}"><span class="meta">Next</span><strong>{{ page.next.title }}</strong></a>{% else %}<span></span>{% endif %}
+    </nav>
+    {% endif %}
+  </article>
+  {% if page.toc | length > 0 %}
+  <aside class="toc" aria-label="Table of contents">
+    <p class="toc-title">On this page</p>
+    {% for item in page.toc %}
+      <a class="toc-depth-{{ item.level }}" href="#{{ item.id }}">{{ item.text }}</a>
+    {% endfor %}
+  </aside>
+  {% endif %}
+</div>
+{% endblock %}

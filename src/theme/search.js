@@ -1,4 +1,4 @@
-// Cairn Search - client-side full-text search with keyboard navigation
+// Cairn Full-Text Search
 (function() {
   const input = document.querySelector('[data-search-input]');
   const results = document.querySelector('[data-search-results]');
@@ -6,153 +6,128 @@
   if (!input || !results || !empty) return;
 
   let index = [];
-  let activeIndex = -1;
 
   function normalize(value) {
-    return String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  }
-
-  function highlight(text, terms) {
-    if (!text || !terms.length) return escapeHtml(text || '');
-    let result = escapeHtml(text);
-    for (const term of terms) {
-      const re = new RegExp('(' + term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
-      result = result.replace(re, '<mark>$1</mark>');
-    }
-    return result;
+    return String(value || '').toLowerCase();
   }
 
   function escapeHtml(str) {
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function buildSnippet(body, terms) {
+    if (!body) return '';
+    const lower = body.toLowerCase();
+    let bestPos = -1;
+    for (const term of terms) {
+      const idx = lower.indexOf(term);
+      if (idx !== -1 && (bestPos === -1 || idx < bestPos)) bestPos = idx;
+    }
+    if (bestPos === -1) return body.slice(0, 180) + (body.length > 180 ? '...' : '');
+    const start = Math.max(0, bestPos - 60);
+    const end = Math.min(body.length, start + 200);
+    const prefix = start > 0 ? '...' : '';
+    const suffix = end < body.length ? '...' : '';
+    return prefix + body.slice(start, end) + suffix;
+  }
+
+  function highlight(text, terms) {
+    let out = escapeHtml(text);
+    for (const term of terms) {
+      if (!term) continue;
+      const re = new RegExp('(' + term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
+      out = out.replace(re, '<mark>$1</mark>');
+    }
+    return out;
+  }
+
+  function score(item, terms) {
+    const title = normalize(item.title);
+    const section = normalize(item.section);
+    const tags = normalize((item.tags || []).join(' '));
+    const headings = normalize((item.headings || []).join(' '));
+    const desc = normalize(item.description);
+    const body = normalize(item.body);
+    let total = 0;
+    for (const term of terms) {
+      const inTitle = title.includes(term);
+      const inTags = tags.includes(term);
+      const inHeadings = headings.includes(term);
+      const inDesc = desc.includes(term);
+      const inSection = section.includes(term);
+      const inBody = body.includes(term);
+      if (!inTitle && !inTags && !inHeadings && !inDesc && !inSection && !inBody) return -1;
+      if (inTitle) total += 25;
+      if (inHeadings) total += 12;
+      if (inTags) total += 10;
+      if (inDesc) total += 6;
+      if (inSection) total += 4;
+      if (inBody) total += 2;
+    }
+    return total;
   }
 
   function render(items, terms) {
     results.innerHTML = '';
     empty.hidden = items.length !== 0;
-    activeIndex = -1;
-    const fragment = document.createDocumentFragment();
+    const frag = document.createDocumentFragment();
     for (const item of items.slice(0, 30)) {
       const li = document.createElement('li');
-      li.setAttribute('role', 'option');
-      const title = document.createElement('a');
-      title.className = 'search-hit-title';
-      title.href = '../' + item.url;
-      title.innerHTML = highlight(item.title, terms);
-      const path = document.createElement('div');
-      path.className = 'search-hit-path';
-      path.textContent = item.path;
-      const desc = document.createElement('p');
-      desc.className = 'description';
-      const descText = item.description || item.excerpt || '';
-      desc.innerHTML = highlight(descText.slice(0, 160), terms);
-      li.append(title, path, desc);
-      fragment.append(li);
+      const a = document.createElement('a');
+      a.href = item.url;
+      a.innerHTML = highlight(item.title, terms);
+      const h3 = document.createElement('h3');
+      h3.appendChild(a);
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = [item.section, item.date].filter(Boolean).join(' · ');
+      const p = document.createElement('p');
+      p.className = 'description';
+      const snippet = terms.length ? buildSnippet(item.body || item.description, terms) : (item.description || (item.body || '').slice(0, 180));
+      p.innerHTML = highlight(snippet, terms);
+      li.append(h3, meta, p);
+      frag.appendChild(li);
     }
-    results.append(fragment);
-  }
-
-  function score(item, terms) {
-    const title = normalize(item.title);
-    const path = normalize(item.path);
-    const tags = normalize((item.tags || []).join(' '));
-    const desc = normalize(item.description || '');
-    const body = normalize(item.excerpt || '');
-    let s = 0;
-    for (const term of terms) {
-      const inTitle = title.includes(term);
-      const inPath = path.includes(term);
-      const inTags = tags.includes(term);
-      const inDesc = desc.includes(term);
-      const inBody = body.includes(term);
-      if (!inTitle && !inPath && !inTags && !inDesc && !inBody) return -1;
-      if (inTitle) s += 20;
-      if (title === term) s += 30;
-      if (title.startsWith(term)) s += 10;
-      if (inTags) s += 8;
-      if (inPath) s += 4;
-      if (inDesc) s += 3;
-      if (inBody) s += 1;
-    }
-    return s;
+    results.appendChild(frag);
   }
 
   function search(query) {
     const q = normalize(query).trim();
     if (!q) {
       render(index.slice(0, 15), []);
-      updateUrl('');
       return;
     }
     const terms = q.split(/\s+/).filter(Boolean);
-    const scored = [];
+    const matches = [];
     for (const item of index) {
       const s = score(item, terms);
-      if (s > 0) scored.push({ item, score: s });
+      if (s > 0) matches.push({ item, s });
     }
-    scored.sort((a, b) => b.score - a.score);
-    render(scored.map(x => x.item), terms);
-    updateUrl(query);
+    matches.sort((a, b) => b.s - a.s);
+    render(matches.map(m => m.item), terms);
   }
 
-  function updateUrl(query) {
-    const url = new URL(window.location);
-    if (query) {
-      url.searchParams.set('q', query);
-    } else {
-      url.searchParams.delete('q');
-    }
-    history.replaceState(null, '', url);
-  }
-
-  function getInitialQuery() {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('q') || '';
-  }
-
-  // Keyboard navigation
-  input.addEventListener('keydown', e => {
-    const items = results.querySelectorAll('li');
-    if (!items.length) return;
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      activeIndex = Math.min(activeIndex + 1, items.length - 1);
-      updateActive(items);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      activeIndex = Math.max(activeIndex - 1, -1);
-      updateActive(items);
-    } else if (e.key === 'Enter' && activeIndex >= 0) {
-      e.preventDefault();
-      const link = items[activeIndex].querySelector('a');
-      if (link) link.click();
-    }
-  });
-
-  function updateActive(items) {
-    items.forEach((li, i) => {
-      li.classList.toggle('active', i === activeIndex);
-      if (i === activeIndex) li.scrollIntoView({ block: 'nearest' });
-    });
-  }
-
-  // Initialize with URL query parameter
-  const initialQuery = getInitialQuery();
-  if (initialQuery) input.value = initialQuery;
-
-  fetch('../search-index.json')
+  fetch('/search-index.json')
     .then(r => r.json())
     .then(data => {
       index = data;
+      const params = new URLSearchParams(window.location.search);
+      const initial = params.get('q') || '';
+      if (initial) input.value = initial;
       search(input.value);
     })
     .catch(() => {
       empty.hidden = false;
-      empty.textContent = 'Search index could not be loaded.';
+      empty.textContent = 'Could not load search index.';
     });
 
-  let debounceTimer;
+  let timer;
   input.addEventListener('input', () => {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => search(input.value), 80);
+    clearTimeout(timer);
+    timer = setTimeout(() => search(input.value), 60);
   });
 })();

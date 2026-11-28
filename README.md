@@ -5,9 +5,19 @@
 </p>
 
 <p align="center">
-  Turn your Obsidian vault into a website.<br>
-  Single binary, zero config, builds in milliseconds.
+  A fast, Hugo-style static site generator written in pure Zig.<br>
+  Single binary, zero runtime dependencies, batteries included.
 </p>
+
+## Highlights
+
+- **Hugo-familiar project layout:** `cairn.toml`, `content/`, `layouts/`, `static/`, `data/`, `themes/`, and `public/`.
+- **Real parsers:** Pure-Zig TOML, YAML, and JSON parsers powering `cairn.toml`, frontmatter (`+++`, `---`, `{`), and `data/*`.
+- **Clean template engine:** Jinja/Tera-style syntax (`{{ expr }}`, `{% tag %}`), template inheritance (`extends`/`block`/`super()`), partials (`include`), auto-HTML-escaping with `| safe`, built-in filters, and line/column diagnostics.
+- **CommonMark + GFM + Shortcodes:** Headings with deterministic anchor IDs & structured TOC (`page.toc`), nested lists, task lists, nested blockquotes, aligned GFM tables, footnotes, `<!--more-->` summaries, and Hugo-style shortcodes (`{{< figure ... >}}`, `{{< callout >}}...{{< /callout >}}`).
+- **Build-time syntax highlighting:** Pure-Zig token-based lexer emitting CSS-class spans with zero client-side highlighter JavaScript.
+- **Batteries included:** Leaf & branch page bundles, custom taxonomies, pagination, section prev/next & related pages, alias redirects, RSS (site + per-section), `sitemap.xml`, `robots.txt`, asset fingerprinting (`fingerprint(path)`), full-text `search-index.json`, and a live-reload dev server.
+- **Fast by design:** Parallel worker rendering with per-task arena allocators and dependency-aware incremental builds.
 
 ## Install
 
@@ -18,68 +28,90 @@ zig build -Doptimize=ReleaseFast
 cp zig-out/bin/cairn /usr/local/bin/
 ```
 
-Or after the first release:
+Or via the installer script:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Jeff-Meendering/Cairn/main/install.sh | sh
 ```
 
-## Usage
-
-Point Cairn at your vault:
+## Quick Start
 
 ```sh
-cairn                    # Build current vault → public/
-cairn ~/my-vault         # Build a vault by path
-cairn dev                # Live preview at localhost:8080
-cairn clean              # Remove output
+cairn new site my-site
+cd my-site
+cairn serve
 ```
 
-Wikilinks, embeds, backlinks, tags, callouts, graph view, search, math — all work without configuration.
-
-## Theming
-
-Cairn ships with a clean default theme. To customize:
+Create new content:
 
 ```sh
-cairn theme              # Exports editable theme to theme/
+cairn new blog/my-first-post.md
 ```
 
-This gives you:
-
-```
-theme/
-├── style.css            # Colors, layout, typography
-├── page.html            # HTML template
-└── highlight.js         # Syntax highlighting
-```
-
-Edit these files to make the site yours. Set `theme_path = "theme"` in `cairn.toml` to activate.
-
-Install a theme from a URL:
+Build for production:
 
 ```sh
-cairn theme https://github.com/user/cairn-theme-minimal
+cairn build --minify
 ```
 
-Share themes as folders — no package manager needed.
+## CLI Reference
 
-## Config
-
-Optional. Run `cairn init` to generate a `cairn.toml`:
-
-```toml
-site_title = "My Vault"
-base_url = "https://example.com"
-author = "Your Name"
-excluded_folders = [".obsidian", "private"]
-enable_rss = true
-enable_graph = true
-enable_search = true
+```sh
+cairn [build] [dir]             # Build site into public/ (default)
+cairn serve [dir]               # Live-reload dev server at http://127.0.0.1:1313
+cairn dev [dir]                 # Alias for serve
+cairn new site <dir>            # Scaffold a starter site
+cairn new <section/slug.md>     # Create a new Markdown page with frontmatter
+cairn clean [dir]               # Safely delete Cairn output directory
 ```
 
-No config file needed — Cairn auto-detects your vault and does the right thing.
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `-o, --out <dir>` | Output directory (default: `public`) |
+| `-D, --build-drafts` | Include content marked `draft = true` |
+| `-F, --build-future` | Include content with future publish dates |
+| `--base-url <url>` | Override `base_url` from `cairn.toml` |
+| `--minify` | Minify generated HTML output |
+| `-p, --port <port>` | Dev server port (default: `1313`) |
+
+## Project Layout
+
+```text
+my-site/
+├── cairn.toml              # Site configuration ([params], [taxonomies], [[menus.*]])
+├── content/
+│   ├── _index.md           # Home page content
+│   └── blog/
+│       ├── _index.md       # Branch bundle (section metadata)
+│       └── hello/
+│           ├── index.md    # Leaf bundle
+│           └── diagram.svg # Colocated asset copied alongside page
+├── layouts/
+│   ├── baseof.html         # Base layout with {% block %} slots
+│   ├── index.html          # Home template
+│   ├── list.html           # Section list template
+│   ├── single.html         # Single page template
+│   ├── taxonomy.html       # Taxonomy overview template
+│   ├── term.html           # Taxonomy term listing template
+│   ├── 404.html            # Not found page
+│   ├── partials/           # Reusable includes
+│   └── shortcodes/         # Shortcode templates
+├── data/                   # .toml, .yaml, .json exposed as site.data.*
+├── static/                 # Copied verbatim to output root
+├── themes/<name>/          # Optional theme fallback for layouts/ and static/
+└── public/                 # Generated static site
+```
+
+## Example Site
+
+Explore [examples/starter-site](examples/starter-site) and build it with:
+
+```sh
+zig build run -- build examples/starter-site
+```
 
 ## Deploy
 
-Works anywhere that serves static files. Set your build command to `cairn . -o public` and output directory to `public`.
+Cairn outputs plain static files to `public/`. Set your host's build command to `cairn build --minify` and publish directory to `public`.

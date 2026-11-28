@@ -5,70 +5,128 @@ const fsutil = @import("fsutil.zig");
 const paths = @import("paths.zig");
 const site = @import("site.zig");
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, vault_path: []const u8, out_dir: []const u8, config: Config, port: u16, diagnostics: *Diagnostics) !void {
+pub const ServeOptions = struct {
+    site_root: []const u8 = ".",
+    out_dir: []const u8 = ".cairn-dev",
+    port: u16 = 1313,
+    build_drafts: bool = false,
+    build_future: bool = false,
+};
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, options: ServeOptions, initial_config: Config, diagnostics: *Diagnostics) !void {
+    var dev_cfg = initial_config;
+    const local_base = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{options.port});
+    dev_cfg.base_url = local_base;
+
     var state = DevState{
         .io = io,
-        .vault_path = vault_path,
-        .out_dir = out_dir,
-        .config = config,
+        .site_root = options.site_root,
+        .out_dir = options.out_dir,
+        .local_base_url = local_base,
+        .build_drafts = options.build_drafts,
+        .build_future = options.build_future,
     };
 
-    const summary = try site.buildSite(allocator, io, .{ .vault_path = vault_path, .out_dir = out_dir, .config = config }, diagnostics);
+    const start_ts = std.Io.Clock.awake.now(io);
+    const summary = try site.buildSite(allocator, io, .{
+        .site_root = options.site_root,
+        .out_dir = options.out_dir,
+        .config = dev_cfg,
+        .build_drafts = options.build_drafts,
+        .build_future = options.build_future,
+    }, diagnostics);
     diagnostics.print();
-    std.debug.print("Built {d} pages from {d} published notes into {s}\n", .{ summary.pages_written, summary.notes_published, out_dir });
-    if (summary.incremental_skipped > 0) {
-        std.debug.print("  ({d} unchanged, skipped)\n", .{summary.incremental_skipped});
-    }
-    state.source_stamp = computeSourceStamp(std.heap.page_allocator, io, vault_path, out_dir, config) catch 0;
+    const end_ts = std.Io.Clock.awake.now(io);
+    const elapsed_ms = elapsedMs(start_ts, end_ts);
+
+    std.debug.print("\n  {s}\n", .{dev_cfg.title});
+    std.debug.print("  Built {d} pages in {d}ms\n", .{ summary.pages_written, elapsed_ms });
+    std.debug.print("  Serving at {s}/ (live reload enabled)\n\n", .{local_base});
+
+    state.source_stamp = computeSourceStamp(std.heap.page_allocator, io, options.site_root, options.out_dir) catch 0;
     state.build_id = 1;
 
-    var out = try fsutil.openDirPath(io, out_dir, .{ .iterate = true });
+    var out = try fsutil.openDirPath(io, options.out_dir, .{ .iterate = true });
     defer out.close(io);
 
-    var address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    var address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(options.port) };
     var server = try address.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
 
-    std.debug.print("Serving at http://127.0.0.1:{d}/\n", .{port});
     while (true) {
         const stream = try server.accept(io);
         handleConnection(&state, out, stream) catch |err| {
-            std.debug.print("warning: {s}\n", .{@errorName(err)});
+            std.debug.print("warning: request error: {s}\n", .{@errorName(err)});
         };
     }
 }
 
 const DevState = struct {
     io: std.Io,
-    vault_path: []const u8,
+    site_root: []const u8,
     out_dir: []const u8,
-    config: Config,
+    local_base_url: []const u8,
+    build_drafts: bool,
+    build_future: bool,
     source_stamp: u64 = 0,
     build_id: u64 = 0,
+    last_check_ns: i96 = 0,
 
-    fn rebuildIfChanged(self: *DevState) !void {
-        const stamp = try computeSourceStamp(std.heap.page_allocator, self.io, self.vault_path, self.out_dir, self.config);
+    const min_check_interval_ns: i96 = 250 * std.time.ns_per_ms;
+
+    fn rebuildIfChanged(self: *DevState, force_check: bool) !void {
+        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (!force_check and self.last_check_ns != 0 and (now_ns - self.last_check_ns) < min_check_interval_ns) {
+            return;
+        }
+        self.last_check_ns = now_ns;
+
+        const stamp = try computeSourceStamp(std.heap.smp_allocator, self.io, self.site_root, self.out_dir);
         if (stamp == self.source_stamp) return;
 
-        var build_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var build_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer build_arena.deinit();
         const allocator = build_arena.allocator();
         var diagnostics = Diagnostics.init(allocator);
-        const summary = try site.buildSite(allocator, self.io, .{
-            .vault_path = self.vault_path,
+
+        const start_ts = std.Io.Clock.awake.now(self.io);
+        var cfg = Config.load(allocator, self.io, self.site_root, &diagnostics) catch |err| {
+            diagnostics.print();
+            std.debug.print("Rebuild failed (config): {s}\n", .{@errorName(err)});
+            self.source_stamp = stamp;
+            return;
+        };
+        cfg.base_url = self.local_base_url;
+
+        const summary = site.buildSite(allocator, self.io, .{
+            .site_root = self.site_root,
             .out_dir = self.out_dir,
-            .config = self.config,
-        }, &diagnostics);
+            .config = cfg,
+            .build_drafts = self.build_drafts,
+            .build_future = self.build_future,
+        }, &diagnostics) catch |err| {
+            diagnostics.print();
+            std.debug.print("Rebuild failed: {s}\n", .{@errorName(err)});
+            self.source_stamp = stamp;
+            return;
+        };
         diagnostics.print();
+
+        const end_ts = std.Io.Clock.awake.now(self.io);
         self.source_stamp = stamp;
         self.build_id +%= 1;
-        std.debug.print("Rebuilt {d} pages from {d} published notes\n", .{ summary.pages_written, summary.notes_published });
+        std.debug.print("Rebuilt {d} pages ({d} skipped) in {d}ms\n", .{
+            summary.pages_written,
+            summary.incremental_skipped,
+            elapsedMs(start_ts, end_ts),
+        });
     }
 };
 
 fn handleConnection(state: *DevState, out_dir: std.Io.Dir, stream: std.Io.net.Stream) !void {
     const io = state.io;
     defer stream.close(io);
+
     var request_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer request_arena.deinit();
     const allocator = request_arena.allocator();
@@ -86,15 +144,15 @@ fn handleConnection(state: *DevState, out_dir: std.Io.Dir, stream: std.Io.net.St
     };
 
     if (std.mem.startsWith(u8, request.target, "/__cairn_version")) {
-        try state.rebuildIfChanged();
+        try state.rebuildIfChanged(true);
         const body = try std.fmt.allocPrint(allocator, "{d}\n", .{state.build_id});
         try writeResponse(io, stream, "200 OK", "text/plain; charset=utf-8", body, request.method == .get);
         return;
     }
 
-    try state.rebuildIfChanged();
+    try state.rebuildIfChanged(false);
 
-    const file_path = routeToFile(allocator, request.target) catch |err| switch (err) {
+    var file_path = routeToFile(allocator, request.target) catch |err| switch (err) {
         error.BadRequest => {
             try writeResponse(io, stream, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request", request.method == .get);
             return;
@@ -102,16 +160,27 @@ fn handleConnection(state: *DevState, out_dir: std.Io.Dir, stream: std.Io.net.St
         else => |e| return e,
     };
 
-    const bytes = fsutil.readFileAlloc(out_dir, io, file_path, allocator, 64 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => {
-            const body = fsutil.readFileAlloc(out_dir, io, "404.html", allocator, 64 * 1024 * 1024) catch "Not Found";
-            try writeResponse(io, stream, "404 Not Found", "text/html; charset=utf-8", body, request.method == .get);
-            return;
-        },
+    var bytes_opt = fsutil.readFileAlloc(out_dir, io, file_path, allocator, 64 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound, error.IsDir => null,
         else => |e| return e,
     };
 
-    // Inject live reload script for HTML pages in dev mode
+    // Clean URL fallback: `/blog/post` -> `blog/post/index.html`
+    if (bytes_opt == null and !std.mem.endsWith(u8, file_path, "/index.html") and !std.mem.eql(u8, file_path, "index.html")) {
+        const alt = try std.fmt.allocPrint(allocator, "{s}/index.html", .{file_path});
+        if (fsutil.readFileAlloc(out_dir, io, alt, allocator, 64 * 1024 * 1024)) |b| {
+            file_path = alt;
+            bytes_opt = b;
+        } else |_| {}
+    }
+
+    const bytes = bytes_opt orelse {
+        const body404 = fsutil.readFileAlloc(out_dir, io, "404.html", allocator, 64 * 1024 * 1024) catch "Not Found";
+        const injected404 = injectLiveReload(allocator, body404) catch body404;
+        try writeResponse(io, stream, "404 Not Found", "text/html; charset=utf-8", injected404, request.method == .get);
+        return;
+    };
+
     const ct = contentType(file_path);
     if (std.mem.startsWith(u8, ct, "text/html")) {
         const injected = injectLiveReload(allocator, bytes) catch bytes;
@@ -128,7 +197,7 @@ fn injectLiveReload(allocator: std.mem.Allocator, html: []const u8) ![]const u8 
         \\fetch('/__cairn_version',{cache:'no-store'}).then(function(r){return r.text()}).then(function(t){
         \\if(v===null){v=t;return}if(t!==v)location.reload();
         \\}).catch(function(){});
-        \\}setInterval(check,1000);check();})();
+        \\}setInterval(check,800);check();})();
         \\</script>
     ;
     const close_body = std.mem.lastIndexOf(u8, html, "</body>") orelse return html;
@@ -152,7 +221,7 @@ fn parseRequest(line: []const u8) ?Request {
     return null;
 }
 
-fn routeToFile(allocator: std.mem.Allocator, target: []const u8) ![]const u8 {
+pub fn routeToFile(allocator: std.mem.Allocator, target: []const u8) ![]const u8 {
     const no_query = if (std.mem.indexOfScalar(u8, target, '?')) |idx| target[0..idx] else target;
     const no_fragment = if (std.mem.indexOfScalar(u8, no_query, '#')) |idx| no_query[0..idx] else no_query;
     const clean = std.mem.trimStart(u8, no_fragment, "/");
@@ -176,12 +245,8 @@ fn routeToFile(allocator: std.mem.Allocator, target: []const u8) ![]const u8 {
 fn hasUnsafePathSegment(path: []const u8) bool {
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |segment| {
-        if (std.mem.eql(u8, segment, "..")) return true;
-        if (std.mem.eql(u8, segment, ".")) return true;
-        // Block null bytes and other control characters
-        for (segment) |ch| {
-            if (ch < 0x20) return true;
-        }
+        if (std.mem.eql(u8, segment, "..") or std.mem.eql(u8, segment, ".")) return true;
+        for (segment) |ch| if (ch < 0x20) return true;
     }
     return false;
 }
@@ -189,7 +254,6 @@ fn hasUnsafePathSegment(path: []const u8) bool {
 fn percentDecodePath(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, input.len);
     var i: usize = 0;
     while (i < input.len) {
         if (input[i] == '%' and i + 2 < input.len) {
@@ -204,7 +268,6 @@ fn percentDecodePath(allocator: std.mem.Allocator, input: []const u8) ![]const u
                 continue;
             };
             const decoded_byte = (high << 4) | low;
-            // Block null bytes and path separators encoded as %2F
             if (decoded_byte == 0) return error.BadRequest;
             try out.append(allocator, decoded_byte);
             i += 3;
@@ -247,101 +310,78 @@ fn contentType(path: []const u8) []const u8 {
     if (std.mem.eql(u8, ext, ".ico")) return "image/x-icon";
     if (std.mem.eql(u8, ext, ".woff2")) return "font/woff2";
     if (std.mem.eql(u8, ext, ".woff")) return "font/woff";
-    if (std.mem.eql(u8, ext, ".ttf")) return "font/ttf";
-    if (std.mem.eql(u8, ext, ".otf")) return "font/otf";
-    if (std.mem.eql(u8, ext, ".pdf")) return "application/pdf";
     if (std.mem.eql(u8, ext, ".txt")) return "text/plain; charset=utf-8";
-    if (std.mem.eql(u8, ext, ".md")) return "text/plain; charset=utf-8";
-    if (std.mem.eql(u8, ext, ".mp4")) return "video/mp4";
-    if (std.mem.eql(u8, ext, ".webm")) return "video/webm";
-    if (std.mem.eql(u8, ext, ".mp3")) return "audio/mpeg";
-    if (std.mem.eql(u8, ext, ".ogg")) return "audio/ogg";
-    if (std.mem.eql(u8, ext, ".wav")) return "audio/wav";
-    if (std.mem.eql(u8, ext, ".zip")) return "application/zip";
     if (std.mem.eql(u8, ext, ".wasm")) return "application/wasm";
     return "application/octet-stream";
 }
 
-fn computeSourceStamp(allocator: std.mem.Allocator, io: std.Io, vault_path: []const u8, out_dir: []const u8, config: Config) !u64 {
+fn computeSourceStamp(allocator: std.mem.Allocator, io: std.Io, site_root: []const u8, out_dir: []const u8) !u64 {
+    _ = out_dir;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
 
-    var vault_dir = try fsutil.openDirPath(io, vault_path, .{ .iterate = true });
-    defer vault_dir.close(io);
-
-    const output_rel = try outputPathRelativeToVault(scratch, vault_path, out_dir);
     var hasher = std.hash.Wyhash.init(0);
-    var walker = try vault_dir.walk(scratch);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind == .directory) continue;
-        const rel_path = try paths.toUrlPath(scratch, entry.path);
-        if (shouldIgnoreForDevStamp(rel_path, config, output_rel)) continue;
-        const stat = try vault_dir.statFile(io, rel_path, .{});
-        hashString(&hasher, rel_path);
-        hashU64(&hasher, stat.size);
-        hashU64(&hasher, @intCast(stat.mtime.nanoseconds));
+    var root_dir = try fsutil.openDirPath(io, site_root, .{ .iterate = true });
+    defer root_dir.close(io);
+
+    // Hash cairn.toml
+    if (root_dir.statFile(io, "cairn.toml", .{})) |st| {
+        hashEntry(&hasher, "cairn.toml", st);
+    } else |_| {}
+
+    // Hash all standard Cairn source directories
+    const watch_dirs = [_][]const u8{ "content", "layouts", "static", "data", "themes" };
+    for (watch_dirs) |wd| {
+        var sub = root_dir.openDir(io, wd, .{ .iterate = true }) catch continue;
+        defer sub.close(io);
+        var walker = sub.walk(scratch) catch continue;
+        defer walker.deinit();
+        while (walker.next(io) catch null) |entry| {
+            if (entry.kind == .directory) continue;
+            const rel = paths.toUrlPath(scratch, entry.path) catch continue;
+            if (paths.hasAnyHiddenSegment(rel)) continue;
+            const st = sub.statFile(io, entry.path, .{}) catch continue;
+            hasher.update(wd);
+            hasher.update("/");
+            hashEntry(&hasher, rel, st);
+        }
     }
+
     return hasher.final();
 }
 
-fn outputPathRelativeToVault(allocator: std.mem.Allocator, vault_path: []const u8, out_dir: []const u8) !?[]const u8 {
-    const vault_abs = try std.fs.path.resolve(allocator, &.{vault_path});
-    const out_abs = try std.fs.path.resolve(allocator, &.{out_dir});
-    if (!isWithinPath(out_abs, vault_abs)) return null;
-    const rel = std.mem.trimStart(u8, out_abs[vault_abs.len..], "/\\");
-    if (rel.len == 0) return null;
-    const normalized = try paths.normalizeRelative(allocator, rel);
-    return normalized;
+fn hashEntry(hasher: *std.hash.Wyhash, rel: []const u8, st: std.Io.File.Stat) void {
+    hasher.update(rel);
+    hasher.update(&.{0});
+    var sbuf: [8]u8 = undefined;
+    var tbuf: [16]u8 = undefined;
+    std.mem.writeInt(u64, &sbuf, st.size, .little);
+    std.mem.writeInt(i128, &tbuf, @intCast(st.mtime.nanoseconds), .little);
+    hasher.update(&sbuf);
+    hasher.update(&tbuf);
 }
 
-fn shouldIgnoreForDevStamp(path: []const u8, config: Config, output_rel: ?[]const u8) bool {
-    if (paths.hasAnyHiddenSegment(path)) return true;
-    if (output_rel) |out| {
-        if (paths.startsWithPath(path, out)) return true;
-    }
-    for (config.excluded_folders.items) |folder| {
-        if (paths.startsWithPath(path, folder)) return true;
-    }
-    if (config.included_folders.items.len == 0) return false;
-    for (config.included_folders.items) |folder| {
-        if (paths.startsWithPath(path, folder)) return false;
-    }
-    return true;
+fn elapsedMs(start_ts: std.Io.Timestamp, end_ts: std.Io.Timestamp) u64 {
+    const ns: i96 = end_ts.nanoseconds - start_ts.nanoseconds;
+    return @intCast(@max(0, @divFloor(ns, 1_000_000)));
 }
 
-fn isWithinPath(path: []const u8, parent: []const u8) bool {
-    if (std.mem.eql(u8, path, parent)) return true;
-    if (!std.mem.startsWith(u8, path, parent)) return false;
-    if (path.len <= parent.len) return false;
-    return path[parent.len] == std.fs.path.sep;
-}
-
-fn hashString(hasher: *std.hash.Wyhash, text: []const u8) void {
-    hasher.update(text);
-    hasher.update(&[_]u8{0});
-}
-
-fn hashU64(hasher: *std.hash.Wyhash, value: u64) void {
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, value, .little);
-    hasher.update(&buf);
-}
-
-test "route to file" {
+test "route to file and reject traversal" {
     const gpa = std.testing.allocator;
     const r1 = try routeToFile(gpa, "/");
     defer gpa.free(r1);
     try std.testing.expectEqualStrings("index.html", r1);
 
-    const r2 = try routeToFile(gpa, "/notes/hello/");
+    const r2 = try routeToFile(gpa, "/blog/hello/?ref=home#top");
     defer gpa.free(r2);
-    try std.testing.expectEqualStrings("notes/hello/index.html", r2);
-}
+    try std.testing.expectEqualStrings("blog/hello/index.html", r2);
 
-test "reject path traversal" {
-    const gpa = std.testing.allocator;
-    const result = routeToFile(gpa, "/../etc/passwd");
-    try std.testing.expectError(error.BadRequest, result);
+    const r3 = try routeToFile(gpa, "/docs/my%20guide/");
+    defer gpa.free(r3);
+    try std.testing.expectEqualStrings("docs/my guide/index.html", r3);
+
+    try std.testing.expectError(error.BadRequest, routeToFile(gpa, "/../etc/passwd"));
+    try std.testing.expectError(error.BadRequest, routeToFile(gpa, "/%2e%2e/secret"));
+    try std.testing.expectError(error.BadRequest, routeToFile(gpa, "/foo%00bar"));
 }

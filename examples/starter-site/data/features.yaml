@@ -1,0 +1,6 @@
+- name: Pure Zig Core
+  detail: Single static binary with arena-per-page parallel rendering
+- name: Clean Templates
+  detail: Jinja/Tera-style inheritance, partials, filters, and auto-escaping
+- name: Batteries Included
+  detail: Build-time syntax highlighting, full-text search, RSS, sitemap, and pagination

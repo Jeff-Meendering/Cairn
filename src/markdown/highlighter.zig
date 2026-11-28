@@ -1,0 +1,596 @@
+const std = @import("std");
+const template_engine = @import("../template/engine.zig");
+
+pub const Language = enum {
+    plain,
+    zig,
+    c_like,
+    rust,
+    go,
+    js,
+    python,
+    shell,
+    html,
+    css,
+    json,
+    toml,
+    yaml,
+    sql,
+    markdown,
+};
+
+pub fn resolveLanguage(lang_raw: []const u8) Language {
+    const lang = std.mem.trim(u8, lang_raw, " \t\r\n");
+    if (lang.len == 0) return .plain;
+
+    if (eqlIgnoreCase(lang, "zig")) return .zig;
+    if (eqlIgnoreCase(lang, "c") or eqlIgnoreCase(lang, "cpp") or eqlIgnoreCase(lang, "c++") or
+        eqlIgnoreCase(lang, "h") or eqlIgnoreCase(lang, "hpp") or eqlIgnoreCase(lang, "java") or
+        eqlIgnoreCase(lang, "csharp") or eqlIgnoreCase(lang, "cs")) return .c_like;
+    if (eqlIgnoreCase(lang, "rust") or eqlIgnoreCase(lang, "rs")) return .rust;
+    if (eqlIgnoreCase(lang, "go") or eqlIgnoreCase(lang, "golang")) return .go;
+    if (eqlIgnoreCase(lang, "js") or eqlIgnoreCase(lang, "javascript") or
+        eqlIgnoreCase(lang, "ts") or eqlIgnoreCase(lang, "typescript") or
+        eqlIgnoreCase(lang, "jsx") or eqlIgnoreCase(lang, "tsx")) return .js;
+    if (eqlIgnoreCase(lang, "py") or eqlIgnoreCase(lang, "python")) return .python;
+    if (eqlIgnoreCase(lang, "sh") or eqlIgnoreCase(lang, "bash") or
+        eqlIgnoreCase(lang, "shell") or eqlIgnoreCase(lang, "zsh")) return .shell;
+    if (eqlIgnoreCase(lang, "html") or eqlIgnoreCase(lang, "xml") or eqlIgnoreCase(lang, "svg")) return .html;
+    if (eqlIgnoreCase(lang, "css") or eqlIgnoreCase(lang, "scss")) return .css;
+    if (eqlIgnoreCase(lang, "json") or eqlIgnoreCase(lang, "jsonc")) return .json;
+    if (eqlIgnoreCase(lang, "toml")) return .toml;
+    if (eqlIgnoreCase(lang, "yaml") or eqlIgnoreCase(lang, "yml")) return .yaml;
+    if (eqlIgnoreCase(lang, "sql")) return .sql;
+    if (eqlIgnoreCase(lang, "md") or eqlIgnoreCase(lang, "markdown")) return .markdown;
+    return .plain;
+}
+
+fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+pub fn highlight(allocator: std.mem.Allocator, code: []const u8, lang_name: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, code.len * 2);
+
+    const lang = resolveLanguage(lang_name);
+    switch (lang) {
+        .plain => try template_engine.appendEscapedHtml(&out, allocator, code),
+        .html => try highlightHtml(&out, allocator, code),
+        .css => try highlightCss(&out, allocator, code),
+        .json => try highlightJson(&out, allocator, code),
+        .toml => try highlightToml(&out, allocator, code),
+        .yaml => try highlightYaml(&out, allocator, code),
+        .markdown => try highlightMarkdown(&out, allocator, code),
+        .zig, .c_like, .rust, .go, .js, .python, .shell, .sql => try highlightCode(&out, allocator, code, lang),
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn emitSpan(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cls: []const u8, text: []const u8) !void {
+    try out.appendSlice(allocator, "<span class=\"");
+    try out.appendSlice(allocator, cls);
+    try out.appendSlice(allocator, "\">");
+    try template_engine.appendEscapedHtml(out, allocator, text);
+    try out.appendSlice(allocator, "</span>");
+}
+
+fn highlightCode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8, lang: Language) !void {
+    const hash_comment = lang == .python or lang == .shell;
+    const dash_comment = lang == .sql;
+    const slash_comment = !hash_comment and !dash_comment;
+    const block_comment = slash_comment or lang == .sql;
+    const backtick_string = lang == .js or lang == .go or lang == .shell;
+
+    var i: usize = 0;
+    while (i < src.len) {
+        const ch = src[i];
+
+        // Line comments
+        if ((slash_comment and ch == '/' and i + 1 < src.len and src[i + 1] == '/') or
+            (hash_comment and ch == '#') or
+            (dash_comment and ch == '-' and i + 1 < src.len and src[i + 1] == '-'))
+        {
+            const start = i;
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+            try emitSpan(out, allocator, "hl-comment", src[start..i]);
+            continue;
+        }
+
+        // Block comments /* ... */
+        if (block_comment and ch == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            const start = i;
+            i += 2;
+            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+            if (i + 1 < src.len) i += 2 else i = src.len;
+            try emitSpan(out, allocator, "hl-comment", src[start..i]);
+            continue;
+        }
+
+        // Zig multiline string \\...
+        if (lang == .zig and ch == '\\' and i + 1 < src.len and src[i + 1] == '\\') {
+            const start = i;
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+            try emitSpan(out, allocator, "hl-string", src[start..i]);
+            continue;
+        }
+
+        // Python triple-quoted strings
+        if (lang == .python and (ch == '"' or ch == '\'') and i + 2 < src.len and src[i + 1] == ch and src[i + 2] == ch) {
+            const start = i;
+            const q = ch;
+            i += 3;
+            while (i + 2 < src.len) : (i += 1) {
+                if (src[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (src[i] == q and src[i + 1] == q and src[i + 2] == q) {
+                    i += 3;
+                    break;
+                }
+            }
+            if (i > src.len) i = src.len;
+            try emitSpan(out, allocator, "hl-string", src[start..i]);
+            continue;
+        }
+
+        // Strings & char literals
+        if (ch == '"' or ch == '\'' or (backtick_string and ch == '`')) {
+            // In Rust, avoid treating lifetimes ('a, 'static) as char literals
+            if (lang == .rust and ch == '\'') {
+                if (i + 1 < src.len and (std.ascii.isAlphabetic(src[i + 1]) or src[i + 1] == '_') and
+                    (i + 2 >= src.len or src[i + 2] != '\''))
+                {
+                    const start = i;
+                    i += 1;
+                    while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '_')) : (i += 1) {}
+                    try emitSpan(out, allocator, "hl-type", src[start..i]);
+                    continue;
+                }
+            }
+            const start = i;
+            const q = ch;
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\' and q != '`') {
+                    i += 1;
+                    continue;
+                }
+                if (src[i] == q) {
+                    i += 1;
+                    break;
+                }
+                if (q != '`' and src[i] == '\n') break;
+            }
+            try emitSpan(out, allocator, "hl-string", src[start..i]);
+            continue;
+        }
+
+        // Zig builtins @import, @as, etc.
+        if (lang == .zig and ch == '@' and i + 1 < src.len and (std.ascii.isAlphabetic(src[i + 1]) or src[i + 1] == '_')) {
+            const start = i;
+            i += 1;
+            while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '_')) : (i += 1) {}
+            try emitSpan(out, allocator, "hl-builtin", src[start..i]);
+            continue;
+        }
+
+        // Numbers
+        if (std.ascii.isDigit(ch)) {
+            const start = i;
+            if (ch == '0' and i + 1 < src.len and (src[i + 1] == 'x' or src[i + 1] == 'X' or src[i + 1] == 'b' or src[i + 1] == 'B' or src[i + 1] == 'o' or src[i + 1] == 'O')) {
+                i += 2;
+                while (i < src.len and (std.ascii.isHex(src[i]) or src[i] == '_')) : (i += 1) {}
+            } else {
+                while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '_')) : (i += 1) {}
+                if (i + 1 < src.len and src[i] == '.' and std.ascii.isDigit(src[i + 1])) {
+                    i += 1;
+                    while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '_')) : (i += 1) {}
+                }
+                if (i < src.len and (src[i] == 'e' or src[i] == 'E')) {
+                    i += 1;
+                    if (i < src.len and (src[i] == '+' or src[i] == '-')) i += 1;
+                    while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '_')) : (i += 1) {}
+                }
+            }
+            try emitSpan(out, allocator, "hl-number", src[start..i]);
+            continue;
+        }
+
+        // Identifiers, keywords, types
+        if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            const start = i;
+            while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '_')) : (i += 1) {}
+            const word = src[start..i];
+            if (isKeyword(lang, word)) {
+                try emitSpan(out, allocator, "hl-keyword", word);
+            } else if (isType(lang, word)) {
+                try emitSpan(out, allocator, "hl-type", word);
+            } else if (isBuiltin(lang, word)) {
+                try emitSpan(out, allocator, "hl-builtin", word);
+            } else {
+                try template_engine.appendEscapedHtml(out, allocator, word);
+            }
+            continue;
+        }
+
+        // Operators
+        if (isOperatorChar(ch)) {
+            const start = i;
+            i += 1;
+            while (i < src.len and isOperatorChar(src[i]) and i - start < 3) : (i += 1) {}
+            try emitSpan(out, allocator, "hl-operator", src[start..i]);
+            continue;
+        }
+
+        // Plain / punctuation / whitespace
+        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        i += 1;
+    }
+}
+
+fn highlightHtml(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8) !void {
+    var i: usize = 0;
+    while (i < src.len) {
+        if (std.mem.startsWith(u8, src[i..], "<!--")) {
+            const start = i;
+            if (std.mem.indexOfPos(u8, src, i + 4, "-->")) |end| {
+                i = end + 3;
+            } else {
+                i = src.len;
+            }
+            try emitSpan(out, allocator, "hl-comment", src[start..i]);
+            continue;
+        }
+        if (src[i] == '<') {
+            try emitSpan(out, allocator, "hl-punct", "<");
+            i += 1;
+            if (i < src.len and (src[i] == '/' or src[i] == '!')) {
+                try emitSpan(out, allocator, "hl-punct", src[i .. i + 1]);
+                i += 1;
+            }
+            const tag_start = i;
+            while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '-' or src[i] == ':' or src[i] == '_')) : (i += 1) {}
+            if (i > tag_start) try emitSpan(out, allocator, "hl-tag", src[tag_start..i]);
+
+            while (i < src.len and src[i] != '>') {
+                if (std.ascii.isWhitespace(src[i])) {
+                    try out.append(allocator, src[i]);
+                    i += 1;
+                } else if (src[i] == '/' or src[i] == '=') {
+                    try emitSpan(out, allocator, "hl-punct", src[i .. i + 1]);
+                    i += 1;
+                } else if (src[i] == '"' or src[i] == '\'') {
+                    const q = src[i];
+                    const s_start = i;
+                    i += 1;
+                    while (i < src.len and src[i] != q) : (i += 1) {}
+                    if (i < src.len) i += 1;
+                    try emitSpan(out, allocator, "hl-string", src[s_start..i]);
+                } else {
+                    const a_start = i;
+                    while (i < src.len and !std.ascii.isWhitespace(src[i]) and src[i] != '=' and src[i] != '>' and src[i] != '/') : (i += 1) {}
+                    if (i > a_start) try emitSpan(out, allocator, "hl-attr", src[a_start..i]);
+                }
+            }
+            if (i < src.len and src[i] == '>') {
+                try emitSpan(out, allocator, "hl-punct", ">");
+                i += 1;
+            }
+            continue;
+        }
+        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        i += 1;
+    }
+}
+
+fn highlightCss(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8) !void {
+    var i: usize = 0;
+    var in_block = false;
+    while (i < src.len) {
+        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            const start = i;
+            i += 2;
+            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+            if (i + 1 < src.len) i += 2 else i = src.len;
+            try emitSpan(out, allocator, "hl-comment", src[start..i]);
+            continue;
+        }
+        if (src[i] == '{') {
+            in_block = true;
+            try emitSpan(out, allocator, "hl-punct", "{");
+            i += 1;
+            continue;
+        }
+        if (src[i] == '}') {
+            in_block = false;
+            try emitSpan(out, allocator, "hl-punct", "}");
+            i += 1;
+            continue;
+        }
+        if (src[i] == '"' or src[i] == '\'') {
+            const q = src[i];
+            const start = i;
+            i += 1;
+            while (i < src.len and src[i] != q) : (i += 1) {
+                if (src[i] == '\\') i += 1;
+            }
+            if (i < src.len) i += 1;
+            try emitSpan(out, allocator, "hl-string", src[start..i]);
+            continue;
+        }
+        if (src[i] == '#' and in_block and i + 1 < src.len and std.ascii.isHex(src[i + 1])) {
+            const start = i;
+            i += 1;
+            while (i < src.len and std.ascii.isHex(src[i])) : (i += 1) {}
+            try emitSpan(out, allocator, "hl-number", src[start..i]);
+            continue;
+        }
+        if (std.ascii.isDigit(src[i]) and in_block) {
+            const start = i;
+            while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '.')) : (i += 1) {}
+            while (i < src.len and (std.ascii.isAlphabetic(src[i]) or src[i] == '%')) : (i += 1) {}
+            try emitSpan(out, allocator, "hl-number", src[start..i]);
+            continue;
+        }
+        if (src[i] == '@') {
+            const start = i;
+            i += 1;
+            while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '-')) : (i += 1) {}
+            try emitSpan(out, allocator, "hl-keyword", src[start..i]);
+            continue;
+        }
+        if (in_block and (std.ascii.isAlphabetic(src[i]) or src[i] == '-')) {
+            const start = i;
+            while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '-')) : (i += 1) {}
+            var j = i;
+            while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
+            if (j < src.len and src[j] == ':') {
+                try emitSpan(out, allocator, "hl-attr", src[start..i]);
+            } else {
+                try template_engine.appendEscapedHtml(out, allocator, src[start..i]);
+            }
+            continue;
+        }
+        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        i += 1;
+    }
+}
+
+fn highlightJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8) !void {
+    var i: usize = 0;
+    while (i < src.len) {
+        if (src[i] == '"') {
+            const start = i;
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (src[i] == '"') {
+                    i += 1;
+                    break;
+                }
+            }
+            var j = i;
+            while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
+            const cls = if (j < src.len and src[j] == ':') "hl-key" else "hl-string";
+            try emitSpan(out, allocator, cls, src[start..i]);
+            continue;
+        }
+        if (std.ascii.isDigit(src[i]) or (src[i] == '-' and i + 1 < src.len and std.ascii.isDigit(src[i + 1]))) {
+            const start = i;
+            i += 1;
+            while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '.' or src[i] == 'e' or src[i] == 'E' or src[i] == '+' or src[i] == '-')) : (i += 1) {}
+            try emitSpan(out, allocator, "hl-number", src[start..i]);
+            continue;
+        }
+        if (std.ascii.isAlphabetic(src[i])) {
+            const start = i;
+            while (i < src.len and std.ascii.isAlphabetic(src[i])) : (i += 1) {}
+            const w = src[start..i];
+            if (std.mem.eql(u8, w, "true") or std.mem.eql(u8, w, "false") or std.mem.eql(u8, w, "null")) {
+                try emitSpan(out, allocator, "hl-keyword", w);
+            } else {
+                try template_engine.appendEscapedHtml(out, allocator, w);
+            }
+            continue;
+        }
+        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        i += 1;
+    }
+}
+
+fn highlightToml(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8) !void {
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var first = true;
+    while (it.next()) |line| {
+        if (!first) try out.append(allocator, '\n');
+        first = false;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, trimmed, "#")) {
+            try emitSpan(out, allocator, "hl-comment", line);
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "[")) {
+            try emitSpan(out, allocator, "hl-keyword", line);
+            continue;
+        }
+        if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
+            try emitSpan(out, allocator, "hl-key", line[0..eq]);
+            try emitSpan(out, allocator, "hl-operator", "=");
+            try highlightCode(out, allocator, line[eq + 1 ..], .python);
+            continue;
+        }
+        try template_engine.appendEscapedHtml(out, allocator, line);
+    }
+}
+
+fn highlightYaml(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8) !void {
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var first = true;
+    while (it.next()) |line| {
+        if (!first) try out.append(allocator, '\n');
+        first = false;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, trimmed, "#")) {
+            try emitSpan(out, allocator, "hl-comment", line);
+            continue;
+        }
+        if (std.mem.indexOf(u8, line, ": ") != null or std.mem.endsWith(u8, trimmed, ":")) {
+            const colon = std.mem.indexOfScalar(u8, line, ':').?;
+            try emitSpan(out, allocator, "hl-key", line[0..colon]);
+            try emitSpan(out, allocator, "hl-punct", ":");
+            if (colon + 1 < line.len) {
+                try highlightCode(out, allocator, line[colon + 1 ..], .python);
+            }
+            continue;
+        }
+        try template_engine.appendEscapedHtml(out, allocator, line);
+    }
+}
+
+fn highlightMarkdown(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8) !void {
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var first = true;
+    while (it.next()) |line| {
+        if (!first) try out.append(allocator, '\n');
+        first = false;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, trimmed, "#")) {
+            try emitSpan(out, allocator, "hl-keyword", line);
+        } else if (std.mem.startsWith(u8, trimmed, ">")) {
+            try emitSpan(out, allocator, "hl-comment", line);
+        } else {
+            try template_engine.appendEscapedHtml(out, allocator, line);
+        }
+    }
+}
+
+fn isOperatorChar(ch: u8) bool {
+    return switch (ch) {
+        '+', '-', '*', '/', '%', '=', '!', '<', '>', '&', '|', '^', '~', '?' => true,
+        else => false,
+    };
+}
+
+fn inList(word: []const u8, list: []const []const u8) bool {
+    for (list) |w| if (std.mem.eql(u8, word, w)) return true;
+    return false;
+}
+
+fn inListIgnoreCase(word: []const u8, list: []const []const u8) bool {
+    for (list) |w| if (std.ascii.eqlIgnoreCase(word, w)) return true;
+    return false;
+}
+
+fn isKeyword(lang: Language, w: []const u8) bool {
+    return switch (lang) {
+        .zig => inList(w, &.{
+            "const", "var", "fn", "pub", "return", "if", "else", "while", "for", "switch",
+            "try", "catch", "orelse", "defer", "errdefer", "comptime", "struct", "enum",
+            "union", "error", "test", "break", "continue", "and", "or", "inline", "export",
+            "extern", "packed", "volatile", "align", "unreachable", "undefined", "null",
+            "true", "false", "async", "await", "resume", "suspend", "nosuspend", "threadlocal",
+        }),
+        .c_like => inList(w, &.{
+            "if", "else", "for", "while", "do", "switch", "case", "default", "break",
+            "continue", "return", "struct", "enum", "union", "typedef", "const", "static",
+            "extern", "inline", "sizeof", "class", "public", "private", "protected",
+            "virtual", "override", "namespace", "using", "template", "typename", "new",
+            "delete", "try", "catch", "throw", "true", "false", "nullptr", "NULL", "auto",
+        }),
+        .rust => inList(w, &.{
+            "fn", "let", "mut", "const", "pub", "struct", "enum", "impl", "trait", "for",
+            "in", "while", "loop", "if", "else", "match", "return", "break", "continue",
+            "use", "mod", "crate", "self", "Self", "super", "where", "async", "await",
+            "move", "ref", "unsafe", "extern", "type", "as", "dyn", "true", "false",
+        }),
+        .go => inList(w, &.{
+            "package", "import", "func", "var", "const", "type", "struct", "interface",
+            "map", "chan", "if", "else", "for", "range", "switch", "case", "default",
+            "select", "go", "defer", "return", "break", "continue", "fallthrough",
+            "true", "false", "nil",
+        }),
+        .js => inList(w, &.{
+            "const", "let", "var", "function", "return", "if", "else", "for", "while", "do",
+            "switch", "case", "default", "break", "continue", "class", "extends", "new",
+            "this", "super", "import", "export", "from", "as", "async", "await", "try",
+            "catch", "finally", "throw", "typeof", "instanceof", "in", "of", "yield",
+            "interface", "type", "enum", "readonly", "public", "private", "protected",
+            "true", "false", "null", "undefined",
+        }),
+        .python => inList(w, &.{
+            "def", "class", "return", "if", "elif", "else", "for", "while", "in", "not",
+            "and", "or", "is", "import", "from", "as", "try", "except", "finally", "raise",
+            "with", "yield", "lambda", "pass", "break", "continue", "global", "nonlocal",
+            "assert", "del", "async", "await", "True", "False", "None",
+        }),
+        .shell => inList(w, &.{
+            "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done",
+            "case", "esac", "in", "function", "return", "local", "export", "readonly",
+            "set", "unset", "exit", "true", "false",
+        }),
+        .sql => inListIgnoreCase(w, &.{
+            "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+            "DELETE", "CREATE", "TABLE", "INDEX", "VIEW", "DROP", "ALTER", "JOIN",
+            "LEFT", "RIGHT", "INNER", "OUTER", "ON", "GROUP", "BY", "ORDER", "ASC",
+            "DESC", "LIMIT", "OFFSET", "AS", "AND", "OR", "NOT", "NULL", "IS", "IN",
+            "EXISTS", "DISTINCT", "HAVING", "UNION", "ALL", "PRIMARY", "KEY", "FOREIGN",
+            "REFERENCES", "DEFAULT", "TRUE", "FALSE", "CASE", "WHEN", "THEN", "ELSE", "END",
+        }),
+        else => false,
+    };
+}
+
+fn isType(lang: Language, w: []const u8) bool {
+    return switch (lang) {
+        .zig => blk: {
+            if (inList(w, &.{ "void", "bool", "usize", "isize", "anyerror", "anytype", "type", "noreturn", "f16", "f32", "f64", "f128", "c_int", "c_char" })) break :blk true;
+            if (w.len >= 2 and (w[0] == 'u' or w[0] == 'i')) {
+                for (w[1..]) |c| if (!std.ascii.isDigit(c)) break :blk false;
+                break :blk true;
+            }
+            break :blk false;
+        },
+        .c_like => inList(w, &.{ "void", "int", "char", "short", "long", "float", "double", "bool", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int32_t", "int64_t", "string" }),
+        .rust => inList(w, &.{ "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option", "Result", "Box" }),
+        .go => inList(w, &.{ "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32", "float64", "bool", "byte", "rune", "string", "error", "any" }),
+        .js => inList(w, &.{ "string", "number", "boolean", "void", "any", "unknown", "never", "object", "Array", "Promise", "Map", "Set", "Record" }),
+        .python => inList(w, &.{ "int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes", "object" }),
+        .sql => inListIgnoreCase(w, &.{ "INT", "INTEGER", "BIGINT", "TEXT", "VARCHAR", "BOOLEAN", "FLOAT", "DOUBLE", "NUMERIC", "TIMESTAMP", "DATE", "JSON", "JSONB", "UUID" }),
+        else => false,
+    };
+}
+
+fn isBuiltin(lang: Language, w: []const u8) bool {
+    return switch (lang) {
+        .zig => inList(w, &.{ "std", "builtin" }),
+        .python => inList(w, &.{ "print", "len", "range", "enumerate", "zip", "map", "filter", "sorted", "sum", "min", "max", "open", "isinstance", "type", "super" }),
+        .go => inList(w, &.{ "make", "new", "len", "cap", "append", "copy", "delete", "close", "panic", "recover", "print", "println" }),
+        .js => inList(w, &.{ "console", "Math", "JSON", "Object", "Date", "Error", "RegExp", "window", "document", "fetch" }),
+        .shell => inList(w, &.{ "echo", "printf", "cd", "pwd", "ls", "cp", "mv", "rm", "mkdir", "cat", "grep", "sed", "awk", "curl", "git" }),
+        else => false,
+    };
+}
+
+test "build-time syntax highlighter emits clean escaped tokens" {
+    const gpa = std.testing.allocator;
+    const zig_html = try highlight(gpa, "const x: u32 = @as(u32, 42); // a < b\n", "zig");
+    defer gpa.free(zig_html);
+    try std.testing.expect(std.mem.indexOf(u8, zig_html, "<span class=\"hl-keyword\">const</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_html, "<span class=\"hl-type\">u32</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_html, "<span class=\"hl-builtin\">@as</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_html, "<span class=\"hl-number\">42</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_html, "<span class=\"hl-comment\">// a &lt; b</span>") != null);
+
+    const html_code = try highlight(gpa, "<div class=\"hero\">Hi</div>", "html");
+    defer gpa.free(html_code);
+    try std.testing.expect(std.mem.indexOf(u8, html_code, "<span class=\"hl-tag\">div</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_code, "<span class=\"hl-attr\">class</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_code, "<span class=\"hl-string\">&quot;hero&quot;</span>") != null);
+}

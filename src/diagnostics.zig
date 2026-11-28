@@ -6,7 +6,8 @@ pub const Diagnostic = struct {
     severity: Severity,
     code: []const u8,
     path: []const u8,
-    line: ?usize,
+    line: ?usize = null,
+    column: ?usize = null,
     message: []const u8,
 };
 
@@ -19,31 +20,48 @@ pub const Diagnostics = struct {
     }
 
     pub fn warn(self: *Diagnostics, code: []const u8, path: []const u8, line: ?usize, message: []const u8) !void {
-        try self.items.append(self.allocator, .{
-            .severity = .warning,
-            .code = try self.allocator.dupe(u8, code),
-            .path = try self.allocator.dupe(u8, path),
-            .line = line,
-            .message = try self.allocator.dupe(u8, message),
-        });
+        try self.add(.warning, code, path, line, null, message);
     }
 
     pub fn warnFmt(self: *Diagnostics, code: []const u8, path: []const u8, line: ?usize, comptime fmt: []const u8, args: anytype) !void {
+        const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
         try self.items.append(self.allocator, .{
             .severity = .warning,
             .code = try self.allocator.dupe(u8, code),
             .path = try self.allocator.dupe(u8, path),
             .line = line,
-            .message = try std.fmt.allocPrint(self.allocator, fmt, args),
+            .column = null,
+            .message = msg,
         });
     }
 
     pub fn err(self: *Diagnostics, code: []const u8, path: []const u8, line: ?usize, message: []const u8) !void {
+        try self.add(.err, code, path, line, null, message);
+    }
+
+    pub fn errAt(self: *Diagnostics, code: []const u8, path: []const u8, line: ?usize, column: ?usize, message: []const u8) !void {
+        try self.add(.err, code, path, line, column, message);
+    }
+
+    pub fn errFmt(self: *Diagnostics, code: []const u8, path: []const u8, line: ?usize, column: ?usize, comptime fmt: []const u8, args: anytype) !void {
+        const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
         try self.items.append(self.allocator, .{
             .severity = .err,
             .code = try self.allocator.dupe(u8, code),
             .path = try self.allocator.dupe(u8, path),
             .line = line,
+            .column = column,
+            .message = msg,
+        });
+    }
+
+    fn add(self: *Diagnostics, severity: Severity, code: []const u8, path: []const u8, line: ?usize, column: ?usize, message: []const u8) !void {
+        try self.items.append(self.allocator, .{
+            .severity = severity,
+            .code = try self.allocator.dupe(u8, code),
+            .path = try self.allocator.dupe(u8, path),
+            .line = line,
+            .column = column,
             .message = try self.allocator.dupe(u8, message),
         });
     }
@@ -74,7 +92,11 @@ pub const Diagnostics = struct {
         for (self.items.items) |item| {
             const sev: []const u8 = if (item.severity == .warning) "warning" else "error";
             if (item.line) |line| {
-                std.debug.print("  {s}[{s}]: {s}:{d}: {s}\n", .{ sev, item.code, item.path, line, item.message });
+                if (item.column) |col| {
+                    std.debug.print("  {s}[{s}]: {s}:{d}:{d}: {s}\n", .{ sev, item.code, item.path, line, col, item.message });
+                } else {
+                    std.debug.print("  {s}[{s}]: {s}:{d}: {s}\n", .{ sev, item.code, item.path, line, item.message });
+                }
             } else {
                 std.debug.print("  {s}[{s}]: {s}: {s}\n", .{ sev, item.code, item.path, item.message });
             }

@@ -1,0 +1,44 @@
+title = "Cairn Starter"
+base_url = "https://cairn.example.com"
+language = "en"
+description = "A fast, batteries-included static site built with Cairn in Zig."
+author = "Cairn Team"
+paginate = 2
+enable_rss = true
+enable_sitemap = true
+enable_robots = true
+enable_search = true
+
+[taxonomies]
+tags = "tag"
+categories = "category"
+series = "series"
+
+[params]
+tagline = "Zero runtime dependencies. Sub-second builds."
+repo = "https://github.com/Jeff-Meendering/Cairn"
+
+[[menus.main]]
+name = "Home"
+url = "/"
+weight = 1
+
+[[menus.main]]
+name = "Blog"
+url = "/blog/"
+weight = 2
+
+[[menus.main]]
+name = "Docs"
+url = "/docs/"
+weight = 3
+
+[[menus.main]]
+name = "Tags"
+url = "/tags/"
+weight = 4
+
+[[menus.main]]
+name = "Series"
+url = "/series/"
+weight = 5

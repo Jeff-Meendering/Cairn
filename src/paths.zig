@@ -66,4 +66,8 @@ test "normalize relative paths" {
     const value = try normalizeRelative(gpa, "notes/../assets/./image.png");
     defer gpa.free(value);
     try std.testing.expectEqualStrings("assets/image.png", value);
+
+    const win = try normalizeRelative(gpa, "blog\\2026\\..\\hello\\image.png");
+    defer gpa.free(win);
+    try std.testing.expectEqualStrings("blog/hello/image.png", win);
 }
