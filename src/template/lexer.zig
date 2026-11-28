@@ -26,6 +26,8 @@ pub const TokenKind = enum {
     kw_include,
     kw_with,
     kw_set,
+    kw_macro,
+    kw_endmacro,
     kw_and,
     kw_or,
     kw_not,
@@ -511,6 +513,10 @@ const Lexer = struct {
             .kw_with
         else if (std.mem.eql(u8, word, "set"))
             .kw_set
+        else if (std.mem.eql(u8, word, "macro"))
+            .kw_macro
+        else if (std.mem.eql(u8, word, "endmacro"))
+            .kw_endmacro
         else if (std.mem.eql(u8, word, "and"))
             .kw_and
         else if (std.mem.eql(u8, word, "or"))

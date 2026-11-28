@@ -1,5 +1,5 @@
 const std = @import("std");
-const template_engine = @import("../template/engine.zig");
+const html = @import("../html.zig");
 
 pub const Language = enum {
     plain,
@@ -17,6 +17,9 @@ pub const Language = enum {
     yaml,
     sql,
     markdown,
+    ruby,
+    lua,
+    diff,
 };
 
 pub fn resolveLanguage(lang_raw: []const u8) Language {
@@ -26,7 +29,9 @@ pub fn resolveLanguage(lang_raw: []const u8) Language {
     if (eqlIgnoreCase(lang, "zig")) return .zig;
     if (eqlIgnoreCase(lang, "c") or eqlIgnoreCase(lang, "cpp") or eqlIgnoreCase(lang, "c++") or
         eqlIgnoreCase(lang, "h") or eqlIgnoreCase(lang, "hpp") or eqlIgnoreCase(lang, "java") or
-        eqlIgnoreCase(lang, "csharp") or eqlIgnoreCase(lang, "cs")) return .c_like;
+        eqlIgnoreCase(lang, "csharp") or eqlIgnoreCase(lang, "cs") or eqlIgnoreCase(lang, "kotlin") or
+        eqlIgnoreCase(lang, "kt") or eqlIgnoreCase(lang, "swift") or eqlIgnoreCase(lang, "php") or
+        eqlIgnoreCase(lang, "scala") or eqlIgnoreCase(lang, "dart") or eqlIgnoreCase(lang, "objc")) return .c_like;
     if (eqlIgnoreCase(lang, "rust") or eqlIgnoreCase(lang, "rs")) return .rust;
     if (eqlIgnoreCase(lang, "go") or eqlIgnoreCase(lang, "golang")) return .go;
     if (eqlIgnoreCase(lang, "js") or eqlIgnoreCase(lang, "javascript") or
@@ -34,11 +39,16 @@ pub fn resolveLanguage(lang_raw: []const u8) Language {
         eqlIgnoreCase(lang, "jsx") or eqlIgnoreCase(lang, "tsx")) return .js;
     if (eqlIgnoreCase(lang, "py") or eqlIgnoreCase(lang, "python")) return .python;
     if (eqlIgnoreCase(lang, "sh") or eqlIgnoreCase(lang, "bash") or
-        eqlIgnoreCase(lang, "shell") or eqlIgnoreCase(lang, "zsh")) return .shell;
+        eqlIgnoreCase(lang, "shell") or eqlIgnoreCase(lang, "zsh") or eqlIgnoreCase(lang, "fish") or
+        eqlIgnoreCase(lang, "console") or eqlIgnoreCase(lang, "dockerfile") or eqlIgnoreCase(lang, "docker") or
+        eqlIgnoreCase(lang, "makefile") or eqlIgnoreCase(lang, "make")) return .shell;
     if (eqlIgnoreCase(lang, "html") or eqlIgnoreCase(lang, "xml") or eqlIgnoreCase(lang, "svg")) return .html;
     if (eqlIgnoreCase(lang, "css") or eqlIgnoreCase(lang, "scss")) return .css;
     if (eqlIgnoreCase(lang, "json") or eqlIgnoreCase(lang, "jsonc")) return .json;
-    if (eqlIgnoreCase(lang, "toml")) return .toml;
+    if (eqlIgnoreCase(lang, "toml") or eqlIgnoreCase(lang, "ini") or eqlIgnoreCase(lang, "conf")) return .toml;
+    if (eqlIgnoreCase(lang, "ruby") or eqlIgnoreCase(lang, "rb")) return .ruby;
+    if (eqlIgnoreCase(lang, "lua")) return .lua;
+    if (eqlIgnoreCase(lang, "diff") or eqlIgnoreCase(lang, "patch")) return .diff;
     if (eqlIgnoreCase(lang, "yaml") or eqlIgnoreCase(lang, "yml")) return .yaml;
     if (eqlIgnoreCase(lang, "sql")) return .sql;
     if (eqlIgnoreCase(lang, "md") or eqlIgnoreCase(lang, "markdown")) return .markdown;
@@ -56,14 +66,15 @@ pub fn highlight(allocator: std.mem.Allocator, code: []const u8, lang_name: []co
 
     const lang = resolveLanguage(lang_name);
     switch (lang) {
-        .plain => try template_engine.appendEscapedHtml(&out, allocator, code),
+        .plain => try html.appendEscaped(&out, allocator, code),
         .html => try highlightHtml(&out, allocator, code),
         .css => try highlightCss(&out, allocator, code),
         .json => try highlightJson(&out, allocator, code),
         .toml => try highlightToml(&out, allocator, code),
         .yaml => try highlightYaml(&out, allocator, code),
         .markdown => try highlightMarkdown(&out, allocator, code),
-        .zig, .c_like, .rust, .go, .js, .python, .shell, .sql => try highlightCode(&out, allocator, code, lang),
+        .diff => try highlightDiff(&out, allocator, code),
+        .zig, .c_like, .rust, .go, .js, .python, .shell, .sql, .ruby, .lua => try highlightCode(&out, allocator, code, lang),
     }
 
     return out.toOwnedSlice(allocator);
@@ -73,13 +84,13 @@ fn emitSpan(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cls: []const 
     try out.appendSlice(allocator, "<span class=\"");
     try out.appendSlice(allocator, cls);
     try out.appendSlice(allocator, "\">");
-    try template_engine.appendEscapedHtml(out, allocator, text);
+    try html.appendEscaped(out, allocator, text);
     try out.appendSlice(allocator, "</span>");
 }
 
 fn highlightCode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8, lang: Language) !void {
-    const hash_comment = lang == .python or lang == .shell;
-    const dash_comment = lang == .sql;
+    const hash_comment = lang == .python or lang == .shell or lang == .ruby;
+    const dash_comment = lang == .sql or lang == .lua;
     const slash_comment = !hash_comment and !dash_comment;
     const block_comment = slash_comment or lang == .sql;
     const backtick_string = lang == .js or lang == .go or lang == .shell;
@@ -132,7 +143,9 @@ fn highlightCode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
                     break;
                 }
             }
-            if (i > src.len) i = src.len;
+            // Unterminated: swallow the rest instead of re-lexing the tail as code.
+            if (i + 2 >= src.len and !(i >= start + 6 and std.mem.endsWith(u8, src[start..@min(i, src.len)], &.{ q, q, q }))) i = src.len;
+            i = @min(i, src.len);
             try emitSpan(out, allocator, "hl-string", src[start..i]);
             continue;
         }
@@ -165,6 +178,7 @@ fn highlightCode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
                 }
                 if (q != '`' and src[i] == '\n') break;
             }
+            i = @min(i, src.len);
             try emitSpan(out, allocator, "hl-string", src[start..i]);
             continue;
         }
@@ -212,7 +226,7 @@ fn highlightCode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
             } else if (isBuiltin(lang, word)) {
                 try emitSpan(out, allocator, "hl-builtin", word);
             } else {
-                try template_engine.appendEscapedHtml(out, allocator, word);
+                try html.appendEscaped(out, allocator, word);
             }
             continue;
         }
@@ -227,7 +241,7 @@ fn highlightCode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
         }
 
         // Plain / punctuation / whitespace
-        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        try html.appendEscaped(out, allocator, src[i .. i + 1]);
         i += 1;
     }
 }
@@ -282,7 +296,7 @@ fn highlightHtml(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
             }
             continue;
         }
-        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        try html.appendEscaped(out, allocator, src[i .. i + 1]);
         i += 1;
     }
 }
@@ -319,6 +333,7 @@ fn highlightCss(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []co
                 if (src[i] == '\\') i += 1;
             }
             if (i < src.len) i += 1;
+            i = @min(i, src.len);
             try emitSpan(out, allocator, "hl-string", src[start..i]);
             continue;
         }
@@ -351,11 +366,11 @@ fn highlightCss(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []co
             if (j < src.len and src[j] == ':') {
                 try emitSpan(out, allocator, "hl-attr", src[start..i]);
             } else {
-                try template_engine.appendEscapedHtml(out, allocator, src[start..i]);
+                try html.appendEscaped(out, allocator, src[start..i]);
             }
             continue;
         }
-        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        try html.appendEscaped(out, allocator, src[i .. i + 1]);
         i += 1;
     }
 }
@@ -376,6 +391,7 @@ fn highlightJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
                     break;
                 }
             }
+            i = @min(i, src.len);
             var j = i;
             while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
             const cls = if (j < src.len and src[j] == ':') "hl-key" else "hl-string";
@@ -396,11 +412,11 @@ fn highlightJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
             if (std.mem.eql(u8, w, "true") or std.mem.eql(u8, w, "false") or std.mem.eql(u8, w, "null")) {
                 try emitSpan(out, allocator, "hl-keyword", w);
             } else {
-                try template_engine.appendEscapedHtml(out, allocator, w);
+                try html.appendEscaped(out, allocator, w);
             }
             continue;
         }
-        try template_engine.appendEscapedHtml(out, allocator, src[i .. i + 1]);
+        try html.appendEscaped(out, allocator, src[i .. i + 1]);
         i += 1;
     }
 }
@@ -426,7 +442,7 @@ fn highlightToml(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
             try highlightCode(out, allocator, line[eq + 1 ..], .python);
             continue;
         }
-        try template_engine.appendEscapedHtml(out, allocator, line);
+        try html.appendEscaped(out, allocator, line);
     }
 }
 
@@ -450,7 +466,7 @@ fn highlightYaml(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []c
             }
             continue;
         }
-        try template_engine.appendEscapedHtml(out, allocator, line);
+        try html.appendEscaped(out, allocator, line);
     }
 }
 
@@ -466,7 +482,7 @@ fn highlightMarkdown(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src:
         } else if (std.mem.startsWith(u8, trimmed, ">")) {
             try emitSpan(out, allocator, "hl-comment", line);
         } else {
-            try template_engine.appendEscapedHtml(out, allocator, line);
+            try html.appendEscaped(out, allocator, line);
         }
     }
 }
@@ -478,70 +494,117 @@ fn isOperatorChar(ch: u8) bool {
     };
 }
 
-fn inList(word: []const u8, list: []const []const u8) bool {
-    for (list) |w| if (std.mem.eql(u8, word, w)) return true;
-    return false;
+fn wordSet(comptime list: []const []const u8) std.StaticStringMap(void) {
+    comptime {
+        var kvs: [list.len]struct { []const u8 } = undefined;
+        for (list, 0..) |w, i| kvs[i] = .{w};
+        return std.StaticStringMap(void).initComptime(kvs);
+    }
 }
 
-fn inListIgnoreCase(word: []const u8, list: []const []const u8) bool {
-    for (list) |w| if (std.ascii.eqlIgnoreCase(word, w)) return true;
-    return false;
+/// Keyword lookup through a comptime-built string set (no per-identifier linear scan).
+fn inList(word: []const u8, comptime list: []const []const u8) bool {
+    const set = comptime wordSet(list);
+    return set.has(word);
+}
+
+fn inListIgnoreCase(word: []const u8, comptime list: []const []const u8) bool {
+    var buf: [24]u8 = undefined;
+    if (word.len > buf.len) return false;
+    return inList(std.ascii.upperString(&buf, word), list);
+}
+
+fn highlightDiff(out: *std.ArrayList(u8), allocator: std.mem.Allocator, src: []const u8) !void {
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var first = true;
+    while (it.next()) |line| {
+        if (!first) try out.append(allocator, '\n');
+        first = false;
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "@@")) {
+            try emitSpan(out, allocator, "hl-keyword", line);
+        } else if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---") or std.mem.startsWith(u8, line, "diff ") or std.mem.startsWith(u8, line, "index ")) {
+            try emitSpan(out, allocator, "hl-comment", line);
+        } else if (line[0] == '+') {
+            try emitSpan(out, allocator, "hl-inserted", line);
+        } else if (line[0] == '-') {
+            try emitSpan(out, allocator, "hl-deleted", line);
+        } else {
+            try html.appendEscaped(out, allocator, line);
+        }
+    }
 }
 
 fn isKeyword(lang: Language, w: []const u8) bool {
     return switch (lang) {
         .zig => inList(w, &.{
-            "const", "var", "fn", "pub", "return", "if", "else", "while", "for", "switch",
-            "try", "catch", "orelse", "defer", "errdefer", "comptime", "struct", "enum",
-            "union", "error", "test", "break", "continue", "and", "or", "inline", "export",
-            "extern", "packed", "volatile", "align", "unreachable", "undefined", "null",
-            "true", "false", "async", "await", "resume", "suspend", "nosuspend", "threadlocal",
+            "const",     "var",         "fn",        "pub",   "return",   "if",       "else",   "while",  "for",    "switch",
+            "try",       "catch",       "orelse",    "defer", "errdefer", "comptime", "struct", "enum",   "union",  "error",
+            "test",      "break",       "continue",  "and",   "or",       "inline",   "export", "extern", "packed", "volatile",
+            "align",     "unreachable", "undefined", "null",  "true",     "false",    "async",  "await",  "resume", "suspend",
+            "nosuspend", "threadlocal",
         }),
         .c_like => inList(w, &.{
-            "if", "else", "for", "while", "do", "switch", "case", "default", "break",
-            "continue", "return", "struct", "enum", "union", "typedef", "const", "static",
-            "extern", "inline", "sizeof", "class", "public", "private", "protected",
-            "virtual", "override", "namespace", "using", "template", "typename", "new",
-            "delete", "try", "catch", "throw", "true", "false", "nullptr", "NULL", "auto",
+            "if",       "else",     "for",      "while",  "do",        "switch",    "case",      "default",    "break",
+            "continue", "return",   "struct",   "enum",   "union",     "typedef",   "const",     "static",     "extern",
+            "inline",   "sizeof",   "class",    "public", "private",   "protected", "virtual",   "override",   "namespace",
+            "using",    "template", "typename", "new",    "delete",    "try",       "catch",     "throw",      "true",
+            "false",    "nullptr",  "NULL",     "auto",   "import",    "package",   "interface", "implements", "extends",
+            "final",    "abstract", "fun",      "func",   "val",       "var",       "let",       "when",       "is",
+            "in",       "as",       "null",     "nil",    "this",      "super",     "throws",    "finally",    "function",
+            "echo",     "guard",    "defer",    "object", "companion", "data",      "sealed",    "open",       "internal",
+            "async",    "await",
         }),
         .rust => inList(w, &.{
-            "fn", "let", "mut", "const", "pub", "struct", "enum", "impl", "trait", "for",
-            "in", "while", "loop", "if", "else", "match", "return", "break", "continue",
-            "use", "mod", "crate", "self", "Self", "super", "where", "async", "await",
-            "move", "ref", "unsafe", "extern", "type", "as", "dyn", "true", "false",
+            "fn",     "let",    "mut",  "const", "pub",   "struct", "enum",   "impl",  "trait",    "for",
+            "in",     "while",  "loop", "if",    "else",  "match",  "return", "break", "continue", "use",
+            "mod",    "crate",  "self", "Self",  "super", "where",  "async",  "await", "move",     "ref",
+            "unsafe", "extern", "type", "as",    "dyn",   "true",   "false",
         }),
         .go => inList(w, &.{
-            "package", "import", "func", "var", "const", "type", "struct", "interface",
-            "map", "chan", "if", "else", "for", "range", "switch", "case", "default",
-            "select", "go", "defer", "return", "break", "continue", "fallthrough",
-            "true", "false", "nil",
+            "package", "import", "func", "var",   "const",  "type",  "struct",   "interface",
+            "map",     "chan",   "if",   "else",  "for",    "range", "switch",   "case",
+            "default", "select", "go",   "defer", "return", "break", "continue", "fallthrough",
+            "true",    "false",  "nil",
         }),
         .js => inList(w, &.{
-            "const", "let", "var", "function", "return", "if", "else", "for", "while", "do",
-            "switch", "case", "default", "break", "continue", "class", "extends", "new",
-            "this", "super", "import", "export", "from", "as", "async", "await", "try",
-            "catch", "finally", "throw", "typeof", "instanceof", "in", "of", "yield",
-            "interface", "type", "enum", "readonly", "public", "private", "protected",
-            "true", "false", "null", "undefined",
+            "const",   "let",        "var",     "function", "return",   "if",        "else",    "for",   "while",    "do",
+            "switch",  "case",       "default", "break",    "continue", "class",     "extends", "new",   "this",     "super",
+            "import",  "export",     "from",    "as",       "async",    "await",     "try",     "catch", "finally",  "throw",
+            "typeof",  "instanceof", "in",      "of",       "yield",    "interface", "type",    "enum",  "readonly", "public",
+            "private", "protected",  "true",    "false",    "null",     "undefined",
         }),
         .python => inList(w, &.{
-            "def", "class", "return", "if", "elif", "else", "for", "while", "in", "not",
-            "and", "or", "is", "import", "from", "as", "try", "except", "finally", "raise",
-            "with", "yield", "lambda", "pass", "break", "continue", "global", "nonlocal",
-            "assert", "del", "async", "await", "True", "False", "None",
+            "def",   "class", "return", "if",     "elif",  "else",     "for",    "while",    "in",      "not",
+            "and",   "or",    "is",     "import", "from",  "as",       "try",    "except",   "finally", "raise",
+            "with",  "yield", "lambda", "pass",   "break", "continue", "global", "nonlocal", "assert",  "del",
+            "async", "await", "True",   "False",  "None",
         }),
         .shell => inList(w, &.{
-            "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done",
-            "case", "esac", "in", "function", "return", "local", "export", "readonly",
-            "set", "unset", "exit", "true", "false",
+            "if",   "then", "else",  "elif",     "fi",     "for",   "while",  "until",    "do",  "done",
+            "case", "esac", "in",    "function", "return", "local", "export", "readonly", "set", "unset",
+            "exit", "true", "false",
+        }),
+        .ruby => inList(w, &.{
+            "def",     "end",       "class",   "module",           "if",      "elsif",  "else",        "unless",      "while",         "until",
+            "for",     "in",        "do",      "begin",            "rescue",  "ensure", "raise",       "return",      "yield",         "then",
+            "case",    "when",      "require", "require_relative", "include", "extend", "attr_reader", "attr_writer", "attr_accessor", "self",
+            "super",   "nil",       "true",    "false",            "and",     "or",     "not",         "lambda",      "proc",          "puts",
+            "private", "protected", "public",  "next",             "break",
+        }),
+        .lua => inList(w, &.{
+            "and",   "break", "do",    "else", "elseif", "end", "false",  "for",    "function", "goto",
+            "if",    "in",    "local", "nil",  "not",    "or",  "repeat", "return", "then",     "true",
+            "until", "while",
         }),
         .sql => inListIgnoreCase(w, &.{
-            "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
-            "DELETE", "CREATE", "TABLE", "INDEX", "VIEW", "DROP", "ALTER", "JOIN",
-            "LEFT", "RIGHT", "INNER", "OUTER", "ON", "GROUP", "BY", "ORDER", "ASC",
-            "DESC", "LIMIT", "OFFSET", "AS", "AND", "OR", "NOT", "NULL", "IS", "IN",
-            "EXISTS", "DISTINCT", "HAVING", "UNION", "ALL", "PRIMARY", "KEY", "FOREIGN",
-            "REFERENCES", "DEFAULT", "TRUE", "FALSE", "CASE", "WHEN", "THEN", "ELSE", "END",
+            "SELECT",  "FROM",   "WHERE",   "INSERT",     "INTO",     "VALUES", "UPDATE", "SET",
+            "DELETE",  "CREATE", "TABLE",   "INDEX",      "VIEW",     "DROP",   "ALTER",  "JOIN",
+            "LEFT",    "RIGHT",  "INNER",   "OUTER",      "ON",       "GROUP",  "BY",     "ORDER",
+            "ASC",     "DESC",   "LIMIT",   "OFFSET",     "AS",       "AND",    "OR",     "NOT",
+            "NULL",    "IS",     "IN",      "EXISTS",     "DISTINCT", "HAVING", "UNION",  "ALL",
+            "PRIMARY", "KEY",    "FOREIGN", "REFERENCES", "DEFAULT",  "TRUE",   "FALSE",  "CASE",
+            "WHEN",    "THEN",   "ELSE",    "END",
         }),
         else => false,
     };
@@ -576,6 +639,41 @@ fn isBuiltin(lang: Language, w: []const u8) bool {
         .shell => inList(w, &.{ "echo", "printf", "cd", "pwd", "ls", "cp", "mv", "rm", "mkdir", "cat", "grep", "sed", "awk", "curl", "git" }),
         else => false,
     };
+}
+
+test "highlighter never reads past the end on unterminated strings" {
+    const gpa = std.testing.allocator;
+    // Each of these used to index one past the end of the buffer.
+    const cases = [_][2][]const u8{
+        .{ "path = \"C:\\", "toml" },
+        .{ "key: 'abc\\", "yaml" },
+        .{ "a { content: \"x\\", "css" },
+        .{ "{\"a\": \"b\\", "json" },
+        .{ "x = \"abc\\", "js" },
+        .{ "s = \"\"\"never closed", "python" },
+        .{ "<div class=\"x", "html" },
+    };
+    for (cases) |c| {
+        const out = try highlight(gpa, c[0], c[1]);
+        gpa.free(out);
+    }
+}
+
+test "highlighter covers extra languages" {
+    const gpa = std.testing.allocator;
+    const rb = try highlight(gpa, "def hi # greet\nend\n", "ruby");
+    defer gpa.free(rb);
+    try std.testing.expect(std.mem.indexOf(u8, rb, "<span class=\"hl-keyword\">def</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rb, "<span class=\"hl-comment\"># greet</span>") != null);
+
+    const sql = try highlight(gpa, "select 1 from t", "sql");
+    defer gpa.free(sql);
+    try std.testing.expect(std.mem.indexOf(u8, sql, "<span class=\"hl-keyword\">select</span>") != null);
+
+    const diff = try highlight(gpa, "@@ -1 +1 @@\n-old\n+new\n", "diff");
+    defer gpa.free(diff);
+    try std.testing.expect(std.mem.indexOf(u8, diff, "<span class=\"hl-inserted\">+new</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff, "<span class=\"hl-deleted\">-old</span>") != null);
 }
 
 test "build-time syntax highlighter emits clean escaped tokens" {

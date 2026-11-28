@@ -2,7 +2,11 @@ const std = @import("std");
 const value_mod = @import("../value.zig");
 const template = @import("../template/engine.zig");
 const Diagnostics = @import("../diagnostics.zig").Diagnostics;
+const markdown = @import("markdown.zig");
 const Value = value_mod.Value;
+
+/// Renders Markdown that may contain placeholder tokens for `fragments`.
+pub const MarkdownFn = *const fn (ctx: ?*anyopaque, std.mem.Allocator, []const u8, []const []const u8) anyerror![]u8;
 
 pub const ExpandContext = struct {
     engine: *const template.Engine,
@@ -10,14 +14,52 @@ pub const ExpandContext = struct {
     source_path: []const u8 = "",
     diagnostics: ?*Diagnostics = null,
     /// Optional callback to render markdown for {{% ... %}} inner bodies
-    render_markdown_fn: ?*const fn (std.mem.Allocator, []const u8) anyerror![]u8 = null,
+    render_markdown_fn: ?MarkdownFn = null,
+    render_markdown_ctx: ?*anyopaque = null,
 };
 
-pub fn expandShortcodes(allocator: std.mem.Allocator, source: []const u8, ctx: ExpandContext) ![]u8 {
-    if (std.mem.indexOf(u8, source, "{{<") == null and std.mem.indexOf(u8, source, "{{%") == null) {
-        return allocator.dupe(u8, source);
-    }
+pub const Expanded = struct {
+    /// Markdown source in which every shortcode has been replaced by a
+    /// placeholder token (`markdown.placeholderToken`).
+    text: []const u8,
+    /// Rendered shortcode HTML, indexed by placeholder number.
+    fragments: []const []const u8,
+};
 
+/// Expand shortcodes for a Markdown document.
+///
+/// Shortcode output is *not* spliced back into the Markdown source. It is
+/// handed to the renderer as opaque fragments, so template HTML is never
+/// re-interpreted as Markdown (indented lines becoming code blocks, `_` turning
+/// into emphasis, ...) and keeps working when `raw_html = false`.
+pub fn expand(allocator: std.mem.Allocator, source: []const u8, ctx: ExpandContext) !Expanded {
+    if (!hasShortcode(source)) return .{ .text = source, .fragments = &.{} };
+    var fragments: std.ArrayList([]const u8) = .empty;
+    const text = try expandImpl(allocator, source, ctx, &fragments);
+    return .{ .text = text, .fragments = try fragments.toOwnedSlice(allocator) };
+}
+
+/// Expand shortcodes and splice their HTML directly into the text.
+/// Suitable for HTML contexts (e.g. the inner body of a `{{< ... >}}` pair).
+pub fn expandShortcodes(allocator: std.mem.Allocator, source: []const u8, ctx: ExpandContext) ![]u8 {
+    if (!hasShortcode(source)) return allocator.dupe(u8, source);
+    return expandImpl(allocator, source, ctx, null);
+}
+
+fn hasShortcode(source: []const u8) bool {
+    return std.mem.indexOf(u8, source, "{{<") != null or std.mem.indexOf(u8, source, "{{%") != null;
+}
+
+fn lineOf(source: []const u8, pos: usize) usize {
+    return 1 + std.mem.count(u8, source[0..@min(pos, source.len)], "\n");
+}
+
+fn expandImpl(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    ctx: ExpandContext,
+    fragments: ?*std.ArrayList([]const u8),
+) anyerror![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, source.len);
@@ -98,6 +140,19 @@ pub fn expandShortcodes(allocator: std.mem.Allocator, source: []const u8, ctx: E
                 const tag_content = std.mem.trim(u8, source[i + 3 .. close_pos], " \t\r\n");
                 const after_open = close_pos + close_delim.len;
 
+                // `{{</* name */>}}` renders the shortcode syntax literally (for documentation).
+                if (tag_content.len >= 4 and std.mem.startsWith(u8, tag_content, "/*") and std.mem.endsWith(u8, tag_content, "*/")) {
+                    const literal = std.mem.trim(u8, tag_content[2 .. tag_content.len - 2], " \t\r\n");
+                    try out.appendSlice(allocator, source[i .. i + 3]);
+                    try out.append(allocator, ' ');
+                    try out.appendSlice(allocator, literal);
+                    try out.append(allocator, ' ');
+                    try out.appendSlice(allocator, close_delim);
+                    i = after_open;
+                    at_line_start = false;
+                    continue;
+                }
+
                 if (tag_content.len > 0 and tag_content[0] != '/') {
                     const parsed = try parseShortcodeHeader(allocator, tag_content);
                     const self_closing = parsed.self_closing;
@@ -112,19 +167,26 @@ pub fn expandShortcodes(allocator: std.mem.Allocator, source: []const u8, ctx: E
                         }
                     }
 
-                    // Expand nested shortcodes inside inner body
-                    const expanded_inner = if (inner_raw.len > 0)
-                        try expandShortcodes(allocator, inner_raw, ctx)
-                    else
-                        "";
+                    // Inner body: `{{% %}}` bodies are Markdown (nested shortcodes become
+                    // fragments of that render), `{{< >}}` bodies are HTML (nested output is spliced in).
+                    var final_inner: []const u8 = "";
+                    if (inner_raw.len > 0) {
+                        if (is_md_inner and ctx.render_markdown_fn != null) {
+                            const nested = try expand(allocator, inner_raw, ctx);
+                            final_inner = try ctx.render_markdown_fn.?(ctx.render_markdown_ctx, allocator, nested.text, nested.fragments);
+                        } else {
+                            final_inner = try expandShortcodes(allocator, inner_raw, ctx);
+                        }
+                    }
 
-                    const final_inner: []const u8 = if (is_md_inner and expanded_inner.len > 0 and ctx.render_markdown_fn != null)
-                        try ctx.render_markdown_fn.?(allocator, expanded_inner)
-                    else
-                        expanded_inner;
-
-                    const rendered = try renderShortcode(allocator, parsed, final_inner, ctx);
-                    try out.appendSlice(allocator, rendered);
+                    const rendered = try renderShortcode(allocator, parsed, final_inner, ctx, lineOf(source, i));
+                    if (fragments) |list| {
+                        const token = try markdown.placeholderToken(allocator, list.items.len);
+                        try list.append(allocator, rendered);
+                        try out.appendSlice(allocator, token);
+                    } else {
+                        try out.appendSlice(allocator, rendered);
+                    }
                     i = next_pos;
                     at_line_start = (i > 0 and source[i - 1] == '\n');
                     continue;
@@ -258,11 +320,11 @@ fn findClosingTag(source: []const u8, start: usize, name: []const u8, is_md: boo
     return null;
 }
 
-fn renderShortcode(allocator: std.mem.Allocator, parsed: ParsedHeader, inner: []const u8, ctx: ExpandContext) ![]const u8 {
+fn renderShortcode(allocator: std.mem.Allocator, parsed: ParsedHeader, inner: []const u8, ctx: ExpandContext, line: usize) ![]const u8 {
     const tmpl_name = try std.fmt.allocPrint(allocator, "shortcodes/{s}.html", .{parsed.name});
     if (!ctx.engine.hasTemplate(tmpl_name)) {
         if (ctx.diagnostics) |diag| {
-            try diag.warnFmt("unknown-shortcode", ctx.source_path, null, "Shortcode template not found: {s}", .{tmpl_name});
+            try diag.warnFmt("unknown-shortcode", ctx.source_path, line, "Shortcode template not found: layouts/{s}", .{tmpl_name});
         }
         return std.fmt.allocPrint(allocator, "<!-- unknown shortcode: {s} -->", .{parsed.name});
     }
@@ -295,7 +357,9 @@ fn renderShortcode(allocator: std.mem.Allocator, parsed: ParsedHeader, inner: []
     var err_info: template.ErrorInfo = .{};
     return ctx.engine.render(allocator, tmpl_name, sc_ctx, &err_info) catch {
         if (ctx.diagnostics) |diag| {
-            try diag.errAt("shortcode-render", err_info.template_name, err_info.line, err_info.column, err_info.message);
+            try diag.errFmt("shortcode-render", err_info.template_name, err_info.line, err_info.column, "{s} (shortcode '{s}' used in {s}:{d})", .{
+                err_info.message, parsed.name, ctx.source_path, line,
+            });
         }
         return "";
     };
@@ -335,4 +399,39 @@ test "shortcode expansion skips code blocks and expands self-closing and paired 
     try std.testing.expect(std.mem.indexOf(u8, out, "{{< figure src=\"ignored.png\" >}}") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "`{{< figure src=\"also-ignored.png\" >}}`") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "<aside class=\"callout callout-tip\">Remember to benchmark!</aside>") != null);
+}
+
+test "shortcodes become opaque fragments for the Markdown renderer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var eng = template.Engine.init(a);
+    try eng.addTemplate("shortcodes/box.html", "<div class=\"box\">\n\n    <span>{{ inner }}</span>\n</div>", null);
+    try eng.addTemplate("shortcodes/kbd.html", "<kbd>{{ arg0 }}</kbd>", null);
+
+    const Md = struct {
+        fn render(_: ?*anyopaque, allocator: std.mem.Allocator, text: []const u8, fragments: []const []const u8) anyerror![]u8 {
+            const r = try markdown.render(allocator, text, .{ .placeholders = fragments });
+            return allocator.dupe(u8, r.html);
+        }
+    };
+    const ctx = ExpandContext{ .engine = &eng, .base_context = Value.emptyMap(), .render_markdown_fn = Md.render };
+
+    const input =
+        \\Press {{< kbd Ctrl >}} to continue.
+        \\
+        \\{{% box %}}Some *markdown* and {{< kbd X >}}{{% /box %}}
+        \\
+        \\Literal: {{</* kbd Y */>}}
+    ;
+    const expanded = try expand(a, input, ctx);
+    try std.testing.expectEqual(@as(usize, 2), expanded.fragments.len);
+
+    // raw_html = false must not escape shortcode output.
+    const res = try markdown.render(a, expanded.text, .{ .raw_html = false, .placeholders = expanded.fragments });
+    try std.testing.expect(std.mem.indexOf(u8, res.html, "<p>Press <kbd>Ctrl</kbd> to continue.</p>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.html, "<div class=\"box\">\n\n    <span><p>Some <em>markdown</em> and <kbd>X</kbd></p></span>\n</div>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.html, "<pre>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.html, "Literal: {{&lt; kbd Y &gt;}}") != null);
 }

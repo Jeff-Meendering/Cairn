@@ -16,10 +16,17 @@ jobs:
         with:
           version: 0.16.0
 
+      - name: Check formatting
+        run: zig fmt --check src build.zig
+
       - name: Build and run tests
         run: |
           zig build
-          zig build test
+          # Unit and end-to-end tests, the CommonMark 0.31.2 spec suite, and smoke fuzzing
+          zig build test --summary all
+
+      - name: Cross-compile release targets
+        run: zig build release
 
       - name: Build starter site smoke test
         run: |
@@ -32,3 +39,10 @@ jobs:
           test -f /tmp/cairn-ci-out/rss.xml
           test -f /tmp/cairn-ci-out/sitemap.xml
           test -f /tmp/cairn-ci-out/search-index.json
+          # A second build with no changes must be a no-op.
+          ./zig-out/bin/cairn build examples/starter-site -o /tmp/cairn-ci-out --minify | grep -q "Up to date"
+
+      - name: Benchmark smoke test
+        run: |
+          python3 bench/gen.py /tmp/cairn-bench 2000
+          ./zig-out/bin/cairn build /tmp/cairn-bench --timings

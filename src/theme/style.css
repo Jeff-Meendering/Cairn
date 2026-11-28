@@ -131,6 +131,8 @@ p code, li code, td code {
 .hl-tag { color: #7ee787; }
 .hl-attr { color: #79c0ff; }
 .hl-key { color: #79c0ff; }
+.hl-inserted { color: #7ee787; }
+.hl-deleted { color: #ffa198; }
 img { display: block; max-width: 100%; height: auto; border-radius: var(--radius); border: 1px solid var(--line); }
 figure { margin: 1.5rem 0; }
 figcaption { margin-top: 0.5rem; font-size: 0.88rem; color: var(--muted); text-align: center; }

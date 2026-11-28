@@ -39,6 +39,8 @@ pub fn extract(allocator: std.mem.Allocator, source: []const u8, err_info: ?*Err
                 .format = .toml,
             };
         }
+        if (err_info) |info| info.* = .{ .line = 1, .column = 1, .message = "Unterminated TOML front matter (missing closing '+++')" };
+        return error.UnterminatedFrontmatter;
     }
 
     if (startsWithDelimLine(clean, "---")) |start_offset| {
@@ -62,13 +64,22 @@ pub fn extract(allocator: std.mem.Allocator, source: []const u8, err_info: ?*Err
                 .format = .yaml,
             };
         }
+        if (err_info) |info| info.* = .{ .line = 1, .column = 1, .message = "Unterminated YAML front matter (missing closing '---')" };
+        return error.UnterminatedFrontmatter;
     }
 
     // JSON frontmatter starting with `{`
-    if (clean.len > 0 and clean[0] == '{') {
+    // (a body that opens with `{{< shortcode >}}` or `{{ ... }}` is not front matter)
+    if (clean.len > 1 and clean[0] == '{' and clean[1] != '{') {
         if (findJsonObjectEnd(clean)) |end_idx| {
             const fm_slice = clean[0..end_idx];
-            const parsed = try json_value.parse(allocator, fm_slice);
+            const parsed = json_value.parse(allocator, fm_slice) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    if (err_info) |info| info.* = .{ .line = 1, .column = 1, .message = "Invalid JSON front matter" };
+                    return error.InvalidJsonFrontmatter;
+                },
+            };
             var body_start = end_idx;
             var body_line: usize = 1 + countNewlines(fm_slice);
             if (body_start < clean.len and clean[body_start] == '\r') body_start += 1;
@@ -190,4 +201,23 @@ test "extract TOML, YAML, JSON, and no frontmatter" {
     const r_none = try extract(a, "# Just Markdown\n", null);
     try std.testing.expectEqual(Format.none, r_none.format);
     try std.testing.expectEqualStrings("# Just Markdown\n", r_none.body);
+}
+
+test "front matter edge cases: leading shortcode, unterminated block, bad indentation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A body that starts with a shortcode is not JSON front matter.
+    const sc = try extract(a, "{{< figure src=\"a.png\" >}}\nBody\n", null);
+    try std.testing.expectEqual(Format.none, sc.format);
+
+    // Missing closing delimiter is reported instead of rendering the metadata as body text.
+    var info: ErrorInfo = .{};
+    try std.testing.expectError(error.UnterminatedFrontmatter, extract(a, "---\ntitle: Oops\n\nBody\n", &info));
+    try std.testing.expect(info.message.len > 0);
+
+    // Mis-indented YAML must not silently drop the keys that follow it.
+    try std.testing.expectError(error.InvalidSyntax, extract(a, "---\ntitle: A\n  bad: x\ndate: 2026-01-01\n---\n", &info));
+    try std.testing.expectEqual(@as(usize, 3), info.line);
 }

@@ -1,0 +1,3 @@
+<?xml version="1.0"?>
+<!-- a comment with <svg width="1"> inside -->
+<svg xmlns="http://www.w3.org/2000/svg" width="120px" height='45.4' viewBox="0 0 10 10"><rect width="5" height="5"/></svg>

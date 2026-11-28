@@ -86,6 +86,42 @@ pub const Diagnostics = struct {
         return self.errorCount() > 0;
     }
 
+    /// Order by path, line, then message so output does not depend on thread scheduling.
+    pub fn sort(self: *Diagnostics) void {
+        std.mem.sort(Diagnostic, self.items.items, {}, struct {
+            fn lessThan(_: void, a: Diagnostic, b: Diagnostic) bool {
+                if (a.severity != b.severity) return a.severity == .err;
+                const by_path = std.mem.order(u8, a.path, b.path);
+                if (by_path != .eq) return by_path == .lt;
+                const la = a.line orelse 0;
+                const lb = b.line orelse 0;
+                if (la != lb) return la < lb;
+                return std.mem.order(u8, a.message, b.message) == .lt;
+            }
+        }.lessThan);
+    }
+
+    /// Copy every entry of `other` into this collection (used to merge per-worker results).
+    pub fn absorb(self: *Diagnostics, other: *const Diagnostics) !void {
+        for (other.items.items) |item| {
+            try self.add(item.severity, item.code, item.path, item.line, item.column, item.message);
+        }
+    }
+
+    /// Render all diagnostics as text, one per line (used by the dev-server error page).
+    pub fn format(self: Diagnostics, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.items.items) |item| {
+            const sev: []const u8 = if (item.severity == .warning) "warning" else "error";
+            try out.print(allocator, "{s}[{s}]: {s}", .{ sev, item.code, item.path });
+            if (item.line) |line| try out.print(allocator, ":{d}", .{line});
+            if (item.line != null and item.column != null) try out.print(allocator, ":{d}", .{item.column.?});
+            try out.print(allocator, ": {s}\n", .{item.message});
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn print(self: Diagnostics) void {
         if (self.items.items.len == 0) return;
         std.debug.print("\n", .{});

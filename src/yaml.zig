@@ -80,7 +80,16 @@ const Parser = struct {
         self.skipBlankAndComments();
         if (self.idx >= self.lines.len) return Value.emptyMap();
         const first = self.lines[self.idx];
-        return self.parseBlock(first.indent);
+        const doc = try self.parseBlock(first.indent);
+
+        // Anything left over means the indentation did not line up with any open
+        // block. Report it rather than silently dropping the rest of the document.
+        self.skipBlankAndComments();
+        if (self.idx < self.lines.len) {
+            const stray = self.lines[self.idx];
+            return self.fail(error.InvalidSyntax, stray.line_num, stray.indent + 1, "Unexpected indentation or content in YAML");
+        }
+        return doc;
     }
 
     fn parseBlock(self: *Parser, min_indent: usize) YamlError!Value {

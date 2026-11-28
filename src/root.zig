@@ -1,5 +1,3 @@
-pub const version = "0.5.0";
-
 pub const value = @import("value.zig");
 pub const Value = value.Value;
 pub const Date = value.Date;
@@ -12,6 +10,9 @@ pub const Diagnostics = @import("diagnostics.zig").Diagnostics;
 pub const fsutil = @import("fsutil.zig");
 pub const paths = @import("paths.zig");
 pub const slug = @import("slug.zig");
+pub const html = @import("html.zig");
+pub const image = @import("image/image.zig");
+pub const pool = @import("pool.zig");
 pub const incremental = @import("incremental.zig");
 pub const Manifest = incremental.Manifest;
 pub const defaults = @import("defaults.zig");
@@ -19,7 +20,9 @@ pub const layouts = @import("layouts.zig");
 pub const content = @import("content.zig");
 pub const outputs = @import("outputs.zig");
 pub const site = @import("site.zig");
+pub const version = site.version;
 pub const scaffold = @import("scaffold.zig");
+pub const import_hugo = @import("import_hugo.zig");
 pub const template = @import("template/engine.zig");
 pub const markdown = @import("markdown/markdown.zig");
 pub const shortcode = @import("markdown/shortcode.zig");
@@ -38,8 +41,12 @@ test {
     _ = @import("frontmatter.zig");
     _ = @import("config.zig");
     _ = @import("slug.zig");
+    _ = @import("html.zig");
+    _ = @import("pool.zig");
     _ = @import("paths.zig");
     _ = @import("incremental.zig");
+    _ = @import("fsutil.zig");
+    _ = @import("content.zig");
     _ = @import("template/engine.zig");
     _ = @import("markdown/highlighter.zig");
     _ = @import("markdown/shortcode.zig");
@@ -48,5 +55,11 @@ test {
     _ = @import("outputs.zig");
     _ = @import("site.zig");
     _ = @import("scaffold.zig");
+    _ = @import("import_hugo.zig");
     _ = @import("server.zig");
+    _ = @import("watch.zig");
+    _ = @import("fuzz_test.zig");
+    _ = @import("commonmark_spec_test.zig");
+    _ = @import("images.zig");
+    _ = @import("image_test.zig");
 }

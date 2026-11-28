@@ -33,6 +33,7 @@ const Parser = struct {
     err_info: ?*ErrorInfo = null,
     extends_path: ?[]const u8 = null,
     blocks: std.StringArrayHashMapUnmanaged([]const ast.Node) = .empty,
+    macros: std.ArrayList(ast.Macro) = .empty,
 
     fn fail(self: *Parser, comptime err: ParseError, tok: Token, msg: []const u8) ParseError {
         if (self.err_info) |info| {
@@ -75,6 +76,7 @@ const Parser = struct {
             .extends = self.extends_path,
             .nodes = nodes,
             .blocks = self.blocks,
+            .macros = try self.macros.toOwnedSlice(self.allocator),
         };
     }
 
@@ -160,6 +162,41 @@ const Parser = struct {
                     } },
                 };
             },
+            .kw_macro => {
+                _ = self.advance();
+                const name_tok = try self.expect(.ident, "Expected macro name after 'macro'");
+                _ = try self.expect(.lparen, "Expected '(' after macro name");
+                var params: std.ArrayList(ast.Macro.Param) = .empty;
+                while (self.current().kind != .rparen and self.current().kind != .eof) {
+                    const param_tok = try self.expect(.ident, "Expected parameter name in macro definition");
+                    var default: ?*const ast.Expr = null;
+                    if (self.current().kind == .assign) {
+                        _ = self.advance();
+                        default = try self.parseExpr();
+                    }
+                    try params.append(self.allocator, .{ .name = param_tok.lexeme, .default = default });
+                    if (self.current().kind == .comma) {
+                        _ = self.advance();
+                    } else break;
+                }
+                _ = try self.expect(.rparen, "Expected ')' after macro parameters");
+                _ = try self.expect(.tag_end, "Expected '%}' after macro definition");
+                const body = try self.parseNodes(&.{.kw_endmacro});
+                if (self.current().kind != .tag_start) {
+                    return self.fail(error.UnclosedBlock, start_tok, "Unclosed '{% macro %}' (missing '{% endmacro %}')");
+                }
+                _ = self.advance(); // {%
+                _ = try self.expect(.kw_endmacro, "Expected 'endmacro'");
+                _ = try self.expect(.tag_end, "Expected '%}' after endmacro");
+                try self.macros.append(self.allocator, .{
+                    .name = name_tok.lexeme,
+                    .params = try params.toOwnedSlice(self.allocator),
+                    .body = body,
+                    .line = start_tok.line,
+                    .col = start_tok.col,
+                });
+                return null; // a definition renders nothing where it appears
+            },
             .kw_set => {
                 _ = self.advance();
                 const name_tok = try self.expect(.ident, "Expected identifier after 'set'");
@@ -185,7 +222,11 @@ const Parser = struct {
                 if (self.current().kind == .ident) _ = self.advance(); // optional block name
                 _ = try self.expect(.tag_end, "Expected '%}' after endblock");
 
-                try self.blocks.put(self.allocator, name_tok.lexeme, body);
+                const gop = try self.blocks.getOrPut(self.allocator, name_tok.lexeme);
+                if (gop.found_existing) {
+                    return self.fail(error.DuplicateBlock, name_tok, "Block name is defined more than once in this template");
+                }
+                gop.value_ptr.* = body;
                 return .{
                     .line = start_tok.line,
                     .col = start_tok.col,
@@ -294,7 +335,23 @@ const Parser = struct {
     }
 
     fn parseExpr(self: *Parser) ParseError!*const ast.Expr {
-        return self.parseOr();
+        const value = try self.parseOr();
+        // Inline conditional: `value if cond else otherwise`
+        if (self.current().kind == .kw_if) {
+            const if_tok = self.advance();
+            const cond = try self.parseOr();
+            var otherwise: ?*const ast.Expr = null;
+            if (self.current().kind == .kw_else) {
+                _ = self.advance();
+                otherwise = try self.parseExpr();
+            }
+            return self.allocExpr(.{
+                .line = if_tok.line,
+                .col = if_tok.col,
+                .kind = .{ .ternary = .{ .cond = cond, .then = value, .otherwise = otherwise } },
+            });
+        }
+        return value;
     }
 
     fn parseOr(self: *Parser) ParseError!*const ast.Expr {
@@ -342,6 +399,30 @@ const Parser = struct {
         var left = try self.parseAdd();
         while (true) {
             const tok = self.current();
+            // Tests: `x is defined`, `x is not empty`, ...
+            if (tok.kind == .ident and std.mem.eql(u8, tok.lexeme, "is")) {
+                _ = self.advance();
+                var negated = false;
+                if (self.current().kind == .kw_not) {
+                    _ = self.advance();
+                    negated = true;
+                }
+                const name_tok = self.current();
+                if (name_tok.kind != .ident and name_tok.kind != .kw_null) {
+                    return self.fail(error.UnexpectedToken, name_tok, "Expected test name after 'is' (defined, none, empty, string, number, list, map, odd, even)");
+                }
+                _ = self.advance();
+                left = try self.allocExpr(.{
+                    .line = tok.line,
+                    .col = tok.col,
+                    .kind = .{ .test_op = .{
+                        .operand = left,
+                        .name = if (name_tok.kind == .kw_null) "none" else name_tok.lexeme,
+                        .negated = negated,
+                    } },
+                });
+                continue;
+            }
             const op: ast.BinaryOp = switch (tok.kind) {
                 .eq => .eq,
                 .neq => .neq,
@@ -562,6 +643,7 @@ const Parser = struct {
 fn isKeywordAsField(kind: TokenKind) bool {
     return switch (kind) {
         .kw_in, .kw_and, .kw_or, .kw_not, .kw_set, .kw_block, .kw_if, .kw_for, .kw_else, .kw_with, .kw_include, .kw_extends => true,
+        .kw_elif, .kw_endif, .kw_endfor, .kw_endblock, .kw_true, .kw_false, .kw_null, .kw_macro, .kw_endmacro => true,
         else => false,
     };
 }

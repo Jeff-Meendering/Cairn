@@ -4,6 +4,8 @@ const parser = @import("parser.zig");
 const value_mod = @import("../value.zig");
 const json_value = @import("../json_value.zig");
 const slug = @import("../slug.zig");
+const html = @import("../html.zig");
+const markdown = @import("../markdown/markdown.zig");
 const Value = value_mod.Value;
 const Date = value_mod.Date;
 pub const ErrorInfo = parser.ErrorInfo;
@@ -15,12 +17,13 @@ pub const RenderError = error{
     InvalidArguments,
     InheritanceCycle,
     IncludeCycle,
+    MacroRecursion,
     DivisionByZero,
     OutOfMemory,
 };
 
 pub const FunctionCallback = *const fn (
-    ctx_ptr: ?*const anyopaque,
+    ctx_ptr: ?*anyopaque,
     allocator: std.mem.Allocator,
     name: []const u8,
     args: []const Value,
@@ -29,9 +32,14 @@ pub const FunctionCallback = *const fn (
 pub const Engine = struct {
     allocator: std.mem.Allocator,
     templates: std.StringHashMapUnmanaged(ast.Template) = .empty,
+    /// Macros from every loaded template, callable by name from anywhere.
+    macros: std.StringHashMapUnmanaged(MacroDef) = .empty,
+    /// Full site URL without trailing slash, e.g. "https://example.com/docs".
     base_url: []const u8 = "",
+    /// Path component of `base_url` without trailing slash ("/docs", or "" at the root).
+    base_path: []const u8 = "",
     fn_hook: ?FunctionCallback = null,
-    fn_hook_ctx: ?*const anyopaque = null,
+    fn_hook_ctx: ?*anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator) Engine {
         return .{ .allocator = allocator };
@@ -39,11 +47,52 @@ pub const Engine = struct {
 
     pub fn addTemplate(self: *Engine, name: []const u8, source: []const u8, err_info: ?*ErrorInfo) parser.ParseError!void {
         const compiled = try parser.parse(self.allocator, name, source, err_info);
+        for (compiled.macros) |macro| {
+            const gop = try self.macros.getOrPut(self.allocator, macro.name);
+            // Re-adding a template replaces its own macros; a clash across files is an error.
+            if (gop.found_existing and !std.mem.eql(u8, gop.value_ptr.template_name, compiled.name)) {
+                if (err_info) |info| {
+                    info.* = .{ .template_name = compiled.name, .line = macro.line, .column = macro.col, .message = "A macro with this name is already defined in another template" };
+                }
+                return error.DuplicateBlock;
+            }
+            gop.value_ptr.* = .{ .macro = macro, .template_name = compiled.name };
+        }
         try self.templates.put(self.allocator, try self.allocator.dupe(u8, name), compiled);
     }
 
     pub fn hasTemplate(self: *const Engine, name: []const u8) bool {
         return self.templates.contains(name);
+    }
+
+    /// Scheme + host of `base_url` ("https://example.com").
+    fn origin(self: *const Engine) []const u8 {
+        const base = std.mem.trimEnd(u8, self.base_url, "/");
+        if (self.base_path.len > 0 and std.mem.endsWith(u8, base, self.base_path)) {
+            return base[0 .. base.len - self.base_path.len];
+        }
+        return base;
+    }
+
+    fn hasBasePath(self: *const Engine, url: []const u8) bool {
+        const bp = self.base_path;
+        if (bp.len == 0) return true;
+        return std.mem.startsWith(u8, url, bp) and (url.len == bp.len or url[bp.len] == '/');
+    }
+
+    /// Site-relative URL including the deployment sub-path: "blog/" -> "/docs/blog/".
+    pub fn relUrl(self: *const Engine, allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+        if (html.isExternalUrl(raw)) return raw;
+        if (raw.len > 0 and raw[0] == '/' and self.base_path.len > 0 and self.hasBasePath(raw)) return raw;
+        const trimmed = std.mem.trimStart(u8, raw, "/");
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.base_path, trimmed });
+    }
+
+    /// Fully qualified URL: "/blog/" -> "https://example.com/docs/blog/".
+    pub fn absUrl(self: *const Engine, allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+        if (html.isExternalUrl(raw)) return raw;
+        const rel = try self.relUrl(allocator, raw);
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ self.origin(), rel });
     }
 
     /// Thread-safe render using a caller-supplied arena allocator.
@@ -87,14 +136,14 @@ pub const Engine = struct {
         }
 
         // Build block override map: block_name -> ordered list of bodies from most-derived to base
-        var block_stacks = std.StringHashMapUnmanaged(std.ArrayList([]const ast.Node)).empty;
+        var block_stacks = std.StringHashMapUnmanaged(std.ArrayList(BlockBody)).empty;
         // Traverse from child (0) to root (chain.len - 1)
         for (chain.items) |t| {
             var it = t.blocks.iterator();
             while (it.next()) |entry| {
                 const gop = try block_stacks.getOrPut(allocator, entry.key_ptr.*);
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
-                try gop.value_ptr.append(allocator, entry.value_ptr.*);
+                try gop.value_ptr.append(allocator, .{ .nodes = entry.value_ptr.*, .template_name = t.name });
             }
         }
 
@@ -104,9 +153,9 @@ pub const Engine = struct {
         defer scopes.deinit(allocator);
         if (context == .map) {
             try scopes.append(allocator, context.map);
-        } else {
-            try scopes.append(allocator, .empty);
         }
+        // `{% set %}` at the top level writes here, never into the caller's context map.
+        try scopes.append(allocator, .empty);
 
         var evaluator = Evaluator{
             .engine = self,
@@ -129,14 +178,26 @@ const ActiveBlock = struct {
     depth: usize, // index in block_stacks[name]
 };
 
+const MacroDef = struct {
+    macro: ast.Macro,
+    template_name: []const u8,
+};
+
+const BlockBody = struct {
+    nodes: []const ast.Node,
+    /// Template that defined this body (reported in render errors).
+    template_name: []const u8,
+};
+
 const Evaluator = struct {
     engine: *const Engine,
     allocator: std.mem.Allocator,
     current_template: []const u8,
     scopes: *std.ArrayList(value_mod.Map),
-    block_stacks: *const std.StringHashMapUnmanaged(std.ArrayList([]const ast.Node)),
+    block_stacks: *const std.StringHashMapUnmanaged(std.ArrayList(BlockBody)),
     active_block: ?ActiveBlock = null,
     include_depth: usize = 0,
+    macro_depth: usize = 0,
     err_info: ?*ErrorInfo = null,
 
     fn fail(self: *Evaluator, comptime err: RenderError, line: usize, col: usize, msg: []const u8) RenderError {
@@ -202,12 +263,13 @@ const Evaluator = struct {
                             try self.scopes.append(self.allocator, .empty);
                             defer _ = self.scopes.pop();
                             const len = l.items.len;
+                            var loop_map = try newLoopMap(self.allocator);
                             for (l.items, 0..) |item, idx| {
                                 if (fs.key_var) |kv| {
                                     try self.setLocal(kv, .{ .int_val = @intCast(idx) });
                                 }
                                 try self.setLocal(fs.val_var, item);
-                                try self.setLoopVar(idx, len);
+                                try self.setLoopVar(&loop_map, idx, len);
                                 try self.renderNodes(fs.body, out);
                             }
                         },
@@ -221,6 +283,7 @@ const Evaluator = struct {
                             defer _ = self.scopes.pop();
                             var it = m.iterator();
                             var idx: usize = 0;
+                            var loop_map = try newLoopMap(self.allocator);
                             while (it.next()) |entry| : (idx += 1) {
                                 if (fs.key_var) |kv| {
                                     try self.setLocal(kv, .{ .string = entry.key_ptr.* });
@@ -228,7 +291,7 @@ const Evaluator = struct {
                                 } else {
                                     try self.setLocal(fs.val_var, .{ .string = entry.key_ptr.* });
                                 }
-                                try self.setLoopVar(idx, len);
+                                try self.setLoopVar(&loop_map, idx, len);
                                 try self.renderNodes(fs.body, out);
                             }
                         },
@@ -240,9 +303,14 @@ const Evaluator = struct {
                 .block_stmt => |bs| {
                     if (self.block_stacks.get(bs.name)) |stack| {
                         const prev_block = self.active_block;
+                        const prev_tmpl = self.current_template;
                         self.active_block = .{ .name = bs.name, .depth = 0 };
-                        defer self.active_block = prev_block;
-                        try self.renderNodes(stack.items[0], out);
+                        self.current_template = stack.items[0].template_name;
+                        defer {
+                            self.active_block = prev_block;
+                            self.current_template = prev_tmpl;
+                        }
+                        try self.renderNodes(stack.items[0].nodes, out);
                     } else {
                         try self.renderNodes(bs.body, out);
                     }
@@ -279,26 +347,40 @@ const Evaluator = struct {
         }
     }
 
-    fn setLoopVar(self: *Evaluator, idx: usize, len: usize) error{OutOfMemory}!void {
+    fn newLoopMap(allocator: std.mem.Allocator) error{OutOfMemory}!value_mod.Map {
         var loop_map: value_mod.Map = .empty;
-        try loop_map.put(self.allocator, "index", .{ .int_val = @intCast(idx + 1) });
-        try loop_map.put(self.allocator, "index0", .{ .int_val = @intCast(idx) });
-        try loop_map.put(self.allocator, "first", .{ .bool_val = idx == 0 });
-        try loop_map.put(self.allocator, "last", .{ .bool_val = idx + 1 == len });
-        try loop_map.put(self.allocator, "length", .{ .int_val = @intCast(len) });
-        try self.setLocal("loop", .{ .map = loop_map });
+        try loop_map.ensureTotalCapacity(allocator, 5);
+        return loop_map;
+    }
+
+    /// Updates the loop's metadata map in place (allocated once per loop, not per iteration).
+    fn setLoopVar(self: *Evaluator, loop_map: *value_mod.Map, idx: usize, len: usize) error{OutOfMemory}!void {
+        loop_map.putAssumeCapacity("index", .{ .int_val = @intCast(idx + 1) });
+        loop_map.putAssumeCapacity("index0", .{ .int_val = @intCast(idx) });
+        loop_map.putAssumeCapacity("first", .{ .bool_val = idx == 0 });
+        loop_map.putAssumeCapacity("last", .{ .bool_val = idx + 1 == len });
+        loop_map.putAssumeCapacity("length", .{ .int_val = @intCast(len) });
+        try self.setLocal("loop", .{ .map = loop_map.* });
     }
 
     fn writeValue(self: *Evaluator, out: *std.ArrayList(u8), val: Value) !void {
         switch (val) {
             .null_val => {},
             .safe_string => |s| try out.appendSlice(self.allocator, s),
-            .string => |s| try appendEscapedHtml(out, self.allocator, s),
+            .string => |s| try html.appendEscaped(out, self.allocator, s),
             else => {
                 const s = try val.toDisplayString(self.allocator);
-                try appendEscapedHtml(out, self.allocator, s);
+                try html.appendEscaped(out, self.allocator, s);
             },
         }
+    }
+
+    /// Text form of a value without copying when it is already a string.
+    fn textOf(self: *Evaluator, val: Value) error{OutOfMemory}![]const u8 {
+        return switch (val) {
+            .string, .safe_string => |s| s,
+            else => try val.toDisplayString(self.allocator),
+        };
     }
 
     fn evalExpr(self: *Evaluator, expr: *const ast.Expr) RenderError!Value {
@@ -347,7 +429,7 @@ const Evaluator = struct {
                 break :blk switch (u.op) {
                     .not_op => .{ .bool_val = !v.isTruthy() },
                     .neg => switch (v) {
-                        .int_val => |i| .{ .int_val = -i },
+                        .int_val => |i| .{ .int_val = -%i },
                         .float_val => |f| .{ .float_val = -f },
                         else => .{ .int_val = 0 },
                     },
@@ -359,6 +441,18 @@ const Evaluator = struct {
                 break :blk try self.applyFilter(input, flt.name, flt.args, expr.line, expr.col);
             },
             .call => |c| try self.evalCall(c.name, c.args, expr.line, expr.col),
+            .ternary => |t| blk: {
+                const cond = try self.evalExpr(t.cond);
+                if (cond.isTruthy()) break :blk try self.evalExpr(t.then);
+                break :blk if (t.otherwise) |o| try self.evalExpr(o) else .null_val;
+            },
+            .test_op => |t| blk: {
+                const v = try self.evalExpr(t.operand);
+                const result = evalTest(v, t.name) orelse {
+                    return self.fail(error.InvalidArguments, expr.line, expr.col, "Unknown test after 'is' (expected defined, none, empty, string, number, list, map, odd, even)");
+                };
+                break :blk .{ .bool_val = result != t.negated };
+            },
         };
     }
 
@@ -394,26 +488,33 @@ const Evaluator = struct {
                 break :blk .{ .string = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ ls, rs }) };
             },
             .add => blk: {
-                if (l == .int_val and r == .int_val) break :blk .{ .int_val = l.int_val + r.int_val };
+                if (l == .int_val and r == .int_val) {
+                    if (std.math.add(i64, l.int_val, r.int_val)) |sum| break :blk .{ .int_val = sum } else |_| {}
+                }
                 if (l.asFloat()) |lf| if (r.asFloat()) |rf| break :blk .{ .float_val = lf + rf };
                 const ls = try l.toDisplayString(self.allocator);
                 const rs = try r.toDisplayString(self.allocator);
                 break :blk .{ .string = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ ls, rs }) };
             },
             .sub => blk: {
-                if (l == .int_val and r == .int_val) break :blk .{ .int_val = l.int_val - r.int_val };
+                if (l == .int_val and r == .int_val) {
+                    if (std.math.sub(i64, l.int_val, r.int_val)) |diff| break :blk .{ .int_val = diff } else |_| {}
+                }
                 if (l.asFloat()) |lf| if (r.asFloat()) |rf| break :blk .{ .float_val = lf - rf };
                 break :blk .{ .int_val = 0 };
             },
             .mul => blk: {
-                if (l == .int_val and r == .int_val) break :blk .{ .int_val = l.int_val * r.int_val };
+                if (l == .int_val and r == .int_val) {
+                    if (std.math.mul(i64, l.int_val, r.int_val)) |prod| break :blk .{ .int_val = prod } else |_| {}
+                }
                 if (l.asFloat()) |lf| if (r.asFloat()) |rf| break :blk .{ .float_val = lf * rf };
                 break :blk .{ .int_val = 0 };
             },
             .div => blk: {
                 if (l == .int_val and r == .int_val) {
                     if (r.int_val == 0) return self.fail(error.DivisionByZero, line, col, "Division by zero");
-                    break :blk .{ .int_val = @divTrunc(l.int_val, r.int_val) };
+                    if (std.math.divTrunc(i64, l.int_val, r.int_val)) |q| break :blk .{ .int_val = q } else |_| {}
+                    break :blk .{ .float_val = @as(f64, @floatFromInt(l.int_val)) / @as(f64, @floatFromInt(r.int_val)) };
                 }
                 if (l.asFloat()) |lf| if (r.asFloat()) |rf| {
                     if (rf == 0.0) return self.fail(error.DivisionByZero, line, col, "Division by zero");
@@ -424,7 +525,7 @@ const Evaluator = struct {
             .mod => blk: {
                 if (l == .int_val and r == .int_val) {
                     if (r.int_val == 0) return self.fail(error.DivisionByZero, line, col, "Modulo by zero");
-                    break :blk .{ .int_val = @mod(l.int_val, r.int_val) };
+                    break :blk .{ .int_val = std.math.mod(i64, l.int_val, r.int_val) catch 0 };
                 }
                 break :blk .{ .int_val = 0 };
             },
@@ -440,10 +541,27 @@ const Evaluator = struct {
             if (next_depth >= stack.items.len) return .{ .safe_string = "" };
             var buf: std.ArrayList(u8) = .empty;
             const prev = self.active_block;
+            const prev_tmpl = self.current_template;
             self.active_block = .{ .name = active.name, .depth = next_depth };
-            defer self.active_block = prev;
-            try self.renderNodes(stack.items[next_depth], &buf);
+            self.current_template = stack.items[next_depth].template_name;
+            defer {
+                self.active_block = prev;
+                self.current_template = prev_tmpl;
+            }
+            try self.renderNodes(stack.items[next_depth].nodes, &buf);
             return .{ .safe_string = try buf.toOwnedSlice(self.allocator) };
+        }
+
+        if (self.engine.macros.get(name)) |def| return self.callMacro(def, args, line, col);
+
+        // t("key") / t("key", "fallback"): UI string for the page's language.
+        if (std.mem.eql(u8, name, "t")) {
+            if (args.len < 1) return self.fail(error.InvalidArguments, line, col, "t() needs a key");
+            const key = try self.evalExpr(args[0].expr);
+            const key_str = key.asString() orelse return key;
+            const strings: Value = self.lookup("site").get("i18n") orelse .null_val;
+            if (strings.get(key_str)) |text| return text;
+            return if (args.len >= 2) try self.evalExpr(args[1].expr) else key;
         }
 
         // Evaluate positional arguments
@@ -484,16 +602,163 @@ const Evaluator = struct {
         return self.fail(error.UnknownFunction, line, col, "Unknown template function");
     }
 
+    fn callMacro(self: *Evaluator, def: MacroDef, args: []const ast.Arg, line: usize, col: usize) RenderError!Value {
+        if (self.macro_depth >= 64) {
+            return self.fail(error.MacroRecursion, line, col, "Macro recursion limit exceeded");
+        }
+        const macro = def.macro;
+
+        // Bind arguments in the caller's scope, then expose them to the body.
+        var locals: value_mod.Map = .empty;
+        try locals.ensureTotalCapacity(self.allocator, macro.params.len);
+        var positional: usize = 0;
+        for (args) |arg| {
+            const value = try self.evalExpr(arg.expr);
+            if (arg.name) |arg_name| {
+                const known = for (macro.params) |p| {
+                    if (std.mem.eql(u8, p.name, arg_name)) break true;
+                } else false;
+                if (!known) return self.fail(error.InvalidArguments, line, col, "Macro has no parameter with this name");
+                locals.putAssumeCapacity(arg_name, value);
+            } else {
+                if (positional >= macro.params.len) return self.fail(error.InvalidArguments, line, col, "Too many arguments in macro call");
+                locals.putAssumeCapacity(macro.params[positional].name, value);
+                positional += 1;
+            }
+        }
+        for (macro.params) |p| {
+            if (locals.contains(p.name)) continue;
+            locals.putAssumeCapacity(p.name, if (p.default) |d| try self.evalExpr(d) else .null_val);
+        }
+
+        try self.scopes.append(self.allocator, locals);
+        defer _ = self.scopes.pop();
+        const prev_tmpl = self.current_template;
+        self.current_template = def.template_name;
+        self.macro_depth += 1;
+        defer {
+            self.macro_depth -= 1;
+            self.current_template = prev_tmpl;
+        }
+
+        var buf: std.ArrayList(u8) = .empty;
+        try self.renderNodes(macro.body, &buf);
+        return .{ .safe_string = try buf.toOwnedSlice(self.allocator) };
+    }
+
     fn applyFilter(self: *Evaluator, input: Value, name: []const u8, args: []const ast.Arg, line: usize, col: usize) RenderError!Value {
         if (std.mem.eql(u8, name, "safe")) {
-            const s = try input.toDisplayString(self.allocator);
-            return .{ .safe_string = s };
+            // No copy: large page bodies pass through here on every render.
+            return .{ .safe_string = try self.textOf(input) };
         }
-        if (std.mem.eql(u8, name, "escape")) {
-            const s = try input.toDisplayString(self.allocator);
+        if (std.mem.eql(u8, name, "escape") or std.mem.eql(u8, name, "e")) {
+            if (input == .safe_string) return input;
+            return .{ .safe_string = try html.escapeAlloc(self.allocator, try self.textOf(input)) };
+        }
+        if (std.mem.eql(u8, name, "capitalize")) {
+            const s = try self.allocator.dupe(u8, try self.textOf(input));
+            for (s, 0..) |c, i| s[i] = if (i == 0) std.ascii.toUpper(c) else std.ascii.toLower(c);
+            return .{ .string = s };
+        }
+        if (std.mem.eql(u8, name, "urlencode")) {
             var out: std.ArrayList(u8) = .empty;
-            try appendEscapedHtml(&out, self.allocator, s);
-            return .{ .safe_string = try out.toOwnedSlice(self.allocator) };
+            try html.appendUrlEncoded(&out, self.allocator, try self.textOf(input));
+            return .{ .string = try out.toOwnedSlice(self.allocator) };
+        }
+        if (std.mem.eql(u8, name, "markdownify")) {
+            const rendered = markdown.render(self.allocator, try self.textOf(input), .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return self.fail(error.InvalidArguments, line, col, "'markdownify' could not render its input"),
+            };
+            return .{ .safe_string = rendered.html };
+        }
+        if (std.mem.eql(u8, name, "string")) {
+            return .{ .string = try self.textOf(input) };
+        }
+        if (std.mem.eql(u8, name, "int")) {
+            return switch (input) {
+                .int_val => input,
+                .float_val => |f| .{ .int_val = std.math.lossyCast(i64, f) },
+                .bool_val => |b| .{ .int_val = @intFromBool(b) },
+                .string, .safe_string => |s| .{ .int_val = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch 0 },
+                else => .{ .int_val = 0 },
+            };
+        }
+        if (std.mem.eql(u8, name, "float")) {
+            return switch (input) {
+                .float_val => input,
+                .int_val => |i| .{ .float_val = @floatFromInt(i) },
+                .string, .safe_string => |s| .{ .float_val = std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t\r\n")) catch 0 },
+                else => .{ .float_val = 0 },
+            };
+        }
+        if (std.mem.eql(u8, name, "abs")) {
+            return switch (input) {
+                .int_val => |i| .{ .int_val = if (i == std.math.minInt(i64)) std.math.maxInt(i64) else @intCast(@abs(i)) },
+                .float_val => |f| .{ .float_val = @abs(f) },
+                else => input,
+            };
+        }
+        if (std.mem.eql(u8, name, "round")) {
+            return switch (input) {
+                .float_val => |f| .{ .int_val = std.math.lossyCast(i64, @round(f)) },
+                else => input,
+            };
+        }
+        if (std.mem.eql(u8, name, "starts_with") or std.mem.eql(u8, name, "ends_with") or std.mem.eql(u8, name, "contains")) {
+            if (args.len < 1) return self.fail(error.InvalidArguments, line, col, "Filter requires 1 argument");
+            const needle = try self.evalExpr(args[0].expr);
+            if (name[0] == 'c') return .{ .bool_val = evalContains(input, needle) };
+            const hay = input.asString() orelse return .{ .bool_val = false };
+            const nd = needle.asString() orelse return .{ .bool_val = false };
+            return .{ .bool_val = if (name[0] == 's') std.mem.startsWith(u8, hay, nd) else std.mem.endsWith(u8, hay, nd) };
+        }
+        if (std.mem.eql(u8, name, "keys") or std.mem.eql(u8, name, "values")) {
+            var out = Value.emptyList();
+            if (input == .map) {
+                var it = input.map.iterator();
+                while (it.next()) |entry| {
+                    try out.list.append(self.allocator, if (name[0] == 'k') .{ .string = entry.key_ptr.* } else entry.value_ptr.*);
+                }
+            }
+            return out;
+        }
+        if (std.mem.eql(u8, name, "unique")) {
+            const items = input.asList() orelse return input;
+            var out = Value.emptyList();
+            outer: for (items) |item| {
+                for (out.list.items) |seen| if (seen.eql(item)) continue :outer;
+                try out.list.append(self.allocator, item);
+            }
+            return out;
+        }
+        if (std.mem.eql(u8, name, "group_by")) {
+            // [{...}, ...] | group_by("section") -> [{ key, items }, ...] in first-seen order
+            const items = input.asList() orelse return Value.emptyList();
+            if (args.len < 1) return self.fail(error.InvalidArguments, line, col, "'group_by' requires a field name");
+            const field_name = (try self.evalExpr(args[0].expr)).asString() orelse "";
+            var out = Value.emptyList();
+            for (items) |item| {
+                const key = item.getPath(field_name) orelse .null_val;
+                const group: *Value = for (out.list.items) |*g| {
+                    const existing: Value = g.get("key") orelse .null_val;
+                    if (existing.eql(key)) break g;
+                } else blk: {
+                    var g = Value.emptyMap();
+                    try g.map.put(self.allocator, "key", key);
+                    try g.map.put(self.allocator, "items", Value.emptyList());
+                    try out.list.append(self.allocator, g);
+                    break :blk &out.list.items[out.list.items.len - 1];
+                };
+                try group.map.getPtr("items").?.list.append(self.allocator, item);
+            }
+            return out;
+        }
+        if (std.mem.eql(u8, name, "word_count")) {
+            var count: i64 = 0;
+            var it = std.mem.tokenizeAny(u8, try self.textOf(input), " \t\r\n");
+            while (it.next()) |_| count += 1;
+            return .{ .int_val = count };
         }
         if (std.mem.eql(u8, name, "lower")) {
             const s = try input.toDisplayString(self.allocator);
@@ -532,7 +797,7 @@ const Evaluator = struct {
             const s = try input.toDisplayString(self.allocator);
             return .{ .string = try slug.slugify(self.allocator, s) };
         }
-        if (std.mem.eql(u8, name, "plainify")) {
+        if (std.mem.eql(u8, name, "plainify") or std.mem.eql(u8, name, "striptags")) {
             const s = try input.toDisplayString(self.allocator);
             return .{ .string = try stripHtmlTags(self.allocator, s) };
         }
@@ -540,8 +805,8 @@ const Evaluator = struct {
             return switch (input) {
                 .list => |l| .{ .int_val = @intCast(l.items.len) },
                 .map => |m| .{ .int_val = @intCast(m.count()) },
-                .string => |s| .{ .int_val = @intCast(s.len) },
-                .safe_string => |s| .{ .int_val = @intCast(s.len) },
+                // Characters, not bytes: "héllo" | length == 5
+                .string, .safe_string => |s| .{ .int_val = @intCast(std.unicode.utf8CountCodepoints(s) catch s.len) },
                 else => .{ .int_val = 0 },
             };
         }
@@ -580,10 +845,10 @@ const Evaluator = struct {
             }
             const s = try input.toDisplayString(self.allocator);
             if (s.len <= max_len) return .{ .string = s };
-            if (max_len <= 3) return .{ .string = s[0..max_len] };
-            var cut = max_len - 3;
+            var cut = if (max_len <= 3) max_len else max_len - 3;
             // Avoid splitting UTF-8 continuation bytes
             while (cut > 0 and (s[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+            if (max_len <= 3) return .{ .string = s[0..cut] };
             return .{ .string = try std.fmt.allocPrint(self.allocator, "{s}...", .{std.mem.trimEnd(u8, s[0..cut], " \t\r\n")}) };
         }
         if (std.mem.eql(u8, name, "replace")) {
@@ -631,9 +896,19 @@ const Evaluator = struct {
                     }
                     return out;
                 },
-                .string => |s| {
+                .string, .safe_string => |s| {
+                    // Reverse by code point so multi-byte characters stay intact.
                     const out = try self.allocator.alloc(u8, s.len);
-                    for (s, 0..) |c, i| out[s.len - 1 - i] = c;
+                    var view = std.unicode.Utf8View.init(s) catch {
+                        for (s, 0..) |c, i| out[s.len - 1 - i] = c;
+                        return .{ .string = out };
+                    };
+                    var it = view.iterator();
+                    var end = s.len;
+                    while (it.nextCodepointSlice()) |cp| {
+                        end -= cp.len;
+                        @memcpy(out[end .. end + cp.len], cp);
+                    }
                     return .{ .string = out };
                 },
                 else => return input,
@@ -659,7 +934,17 @@ const Evaluator = struct {
             }
             return out;
         }
-        if (std.mem.eql(u8, name, "sort_by")) {
+        if (std.mem.eql(u8, name, "limit")) {
+            const items = input.asList() orelse return Value.emptyList();
+            const n: usize = if (args.len >= 1) blk: {
+                const nv = (try self.evalExpr(args[0].expr)).asInt() orelse 0;
+                break :blk if (nv < 0) 0 else @intCast(nv);
+            } else items.len;
+            var out = Value.emptyList();
+            try out.list.appendSlice(self.allocator, items[0..@min(n, items.len)]);
+            return out;
+        }
+        if (std.mem.eql(u8, name, "sort_by") or std.mem.eql(u8, name, "sort")) {
             const items = input.asList() orelse return Value.emptyList();
             const field_name = if (args.len >= 1) (try self.evalExpr(args[0].expr)).asString() orelse "" else "";
             var out = Value.emptyList();
@@ -724,27 +1009,18 @@ const Evaluator = struct {
             return .{ .safe_string = j };
         }
         if (std.mem.eql(u8, name, "rel_url")) {
-            const raw = try input.toDisplayString(self.allocator);
-            if (std.mem.startsWith(u8, raw, "http://") or std.mem.startsWith(u8, raw, "https://") or std.mem.startsWith(u8, raw, "//")) {
-                return .{ .string = raw };
-            }
-            const trimmed = std.mem.trimStart(u8, raw, "/");
-            if (trimmed.len == 0) return .{ .string = "/" };
-            return .{ .string = try std.fmt.allocPrint(self.allocator, "/{s}", .{trimmed}) };
+            return .{ .string = try self.engine.relUrl(self.allocator, try self.textOf(input)) };
+        }
+        if (std.mem.eql(u8, name, "lang_url")) {
+            // Like rel_url, but inside the current language's tree ("/fr/blog/").
+            const raw = try self.textOf(input);
+            if (html.isExternalUrl(raw)) return .{ .string = raw };
+            const home: Value = self.lookup("site").get("home_url") orelse .null_val;
+            const home_url = home.asString() orelse return .{ .string = try self.engine.relUrl(self.allocator, raw) };
+            return .{ .string = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ home_url, std.mem.trimStart(u8, raw, "/") }) };
         }
         if (std.mem.eql(u8, name, "abs_url")) {
-            const raw = try input.toDisplayString(self.allocator);
-            if (std.mem.startsWith(u8, raw, "http://") or std.mem.startsWith(u8, raw, "https://")) {
-                return .{ .string = raw };
-            }
-            const base = std.mem.trimEnd(u8, self.engine.base_url, "/");
-            const trimmed = std.mem.trimStart(u8, raw, "/");
-            if (base.len == 0) {
-                if (trimmed.len == 0) return .{ .string = "/" };
-                return .{ .string = try std.fmt.allocPrint(self.allocator, "/{s}", .{trimmed}) };
-            }
-            if (trimmed.len == 0) return .{ .string = try std.fmt.allocPrint(self.allocator, "{s}/", .{base}) };
-            return .{ .string = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, trimmed }) };
+            return .{ .string = try self.engine.absUrl(self.allocator, try self.textOf(input)) };
         }
         if (std.mem.eql(u8, name, "pluralize")) {
             const count = input.asInt() orelse 0;
@@ -788,32 +1064,25 @@ fn evalContains(container: Value, needle: Value) bool {
     };
 }
 
-pub fn appendEscapedHtml(out: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
-    for (text) |ch| {
-        switch (ch) {
-            '&' => try out.appendSlice(allocator, "&amp;"),
-            '<' => try out.appendSlice(allocator, "&lt;"),
-            '>' => try out.appendSlice(allocator, "&gt;"),
-            '"' => try out.appendSlice(allocator, "&quot;"),
-            '\'' => try out.appendSlice(allocator, "&#39;"),
-            else => try out.append(allocator, ch),
-        }
-    }
+fn evalTest(v: Value, name: []const u8) ?bool {
+    if (std.mem.eql(u8, name, "defined")) return v != .null_val;
+    if (std.mem.eql(u8, name, "undefined") or std.mem.eql(u8, name, "none")) return v == .null_val;
+    if (std.mem.eql(u8, name, "empty")) return !v.isTruthy();
+    if (std.mem.eql(u8, name, "string")) return v == .string or v == .safe_string;
+    if (std.mem.eql(u8, name, "number")) return v == .int_val or v == .float_val;
+    if (std.mem.eql(u8, name, "list") or std.mem.eql(u8, name, "iterable")) return v == .list;
+    if (std.mem.eql(u8, name, "map") or std.mem.eql(u8, name, "mapping")) return v == .map;
+    if (std.mem.eql(u8, name, "odd")) return if (v.asInt()) |i| @mod(i, 2) == 1 else false;
+    if (std.mem.eql(u8, name, "even")) return if (v.asInt()) |i| @mod(i, 2) == 0 else false;
+    return null;
 }
+
+pub const appendEscapedHtml = html.appendEscaped;
 
 fn stripHtmlTags(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    var in_tag = false;
-    for (input) |ch| {
-        if (ch == '<') {
-            in_tag = true;
-        } else if (ch == '>') {
-            in_tag = false;
-        } else if (!in_tag) {
-            try out.append(allocator, ch);
-        }
-    }
+    try html.appendStripped(&out, allocator, input, false);
     return out.toOwnedSlice(allocator);
 }
 
@@ -951,4 +1220,111 @@ test "template error reports filename, line, and column" {
     try std.testing.expectError(error.UnknownFilter, rres);
     try std.testing.expectEqualStrings("layouts/bad_filter.html", rt_err.template_name);
     try std.testing.expectEqual(@as(usize, 2), rt_err.line);
+}
+
+test "top-level set does not leak into the caller's context" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var eng = Engine.init(a);
+    try eng.addTemplate("t.html", "{% set extra = 'x' %}{{ name }}{{ extra }}", null);
+    var ctx = Value.emptyMap();
+    try ctx.put(a, "name", .{ .string = "n" });
+    const before = ctx.map.count();
+    try std.testing.expectEqualStrings("nx", try eng.render(a, "t.html", ctx, null));
+    try std.testing.expectEqual(before, ctx.map.count());
+    try std.testing.expect(ctx.get("extra") == null);
+}
+
+test "arithmetic never overflows, errors name the template that owns the block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var eng = Engine.init(a);
+    try eng.addTemplate("math.html", "{{ big + 1 }}|{{ big * 2 }}|{{ -small }}|{{ small / -1 }}|{{ 7 % -2 }}", null);
+    var ctx = Value.emptyMap();
+    try ctx.put(a, "big", .{ .int_val = std.math.maxInt(i64) });
+    try ctx.put(a, "small", .{ .int_val = std.math.minInt(i64) });
+    _ = try eng.render(a, "math.html", ctx, null); // must not trap
+
+    try eng.addTemplate("base.html", "<main>{% block main %}{% endblock %}</main>", null);
+    try eng.addTemplate("child.html", "{% extends \"base.html\" %}\n{% block main %}\n{{ x | nope }}{% endblock %}", null);
+    var info: ErrorInfo = .{};
+    try std.testing.expectError(error.UnknownFilter, eng.render(a, "child.html", Value.emptyMap(), &info));
+    try std.testing.expectEqualStrings("child.html", info.template_name);
+    try std.testing.expectEqual(@as(usize, 3), info.line);
+
+    var dup: ErrorInfo = .{};
+    try std.testing.expectError(error.DuplicateBlock, eng.addTemplate("dup.html", "{% block a %}{% endblock %}{% block a %}{% endblock %}", &dup));
+}
+
+test "inline conditionals, tests, sub-path URLs, and extra filters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var eng = Engine.init(a);
+    eng.base_url = "https://example.com/docs";
+    eng.base_path = "/docs";
+    try eng.addTemplate("t.html",
+        \\{{ "yes" if flag else "no" }}|{{ "a" if missing is defined else "b" }}|{{ 3 is odd }}|{{ name is not empty }}
+        \\{{ "/blog/" | rel_url }}|{{ "/docs/blog/" | rel_url }}|{{ "/blog/" | abs_url }}|{{ "https://x.dev/" | abs_url }}|{{ "#top" | rel_url }}
+        \\{{ "héllo" | length }}|{{ "héllo" | reverse }}|{{ "a b&c" | urlencode }}|{{ "hello WORLD" | capitalize }}|{{ "**b**" | markdownify }}
+        \\{% for g in posts | group_by("section") %}{{ g.key }}={{ g.items | length }};{% endfor %}|{{ [1, 2, 2, 3] | unique | join("") }}|{{ [1, 2, 3] | limit(2) | join("") }}
+    , null);
+
+    var posts = Value.emptyList();
+    for ([_][]const u8{ "blog", "docs", "blog" }) |sec| {
+        var m = Value.emptyMap();
+        try m.put(a, "section", .{ .string = sec });
+        try posts.list.append(a, m);
+    }
+    var ctx = Value.emptyMap();
+    try ctx.put(a, "flag", .{ .bool_val = true });
+    try ctx.put(a, "name", .{ .string = "x" });
+    try ctx.put(a, "posts", posts);
+
+    const out = try eng.render(a, "t.html", ctx, null);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    try std.testing.expectEqualStrings("yes|b|true|true", lines.next().?);
+    try std.testing.expectEqualStrings("/docs/blog/|/docs/blog/|https://example.com/docs/blog/|https://x.dev/|#top", lines.next().?);
+    try std.testing.expectEqualStrings("5|olléh|a%20b%26c|Hello world|<p><strong>b</strong></p>", lines.next().?);
+    _ = lines.next(); // markdownify ends its paragraph with a newline
+    try std.testing.expectEqualStrings("blog=2;docs=1;|123|12", lines.next().?);
+}
+
+test "macros: positional, named and default arguments, shared across templates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var eng = Engine.init(a);
+    try eng.addTemplate("macros.html",
+        \\{% macro card(title, href="#", class="card") -%}
+        \\<a class="{{ class }}" href="{{ href }}">{{ title }}</a>
+        \\{%- endmacro %}
+        \\{% macro countdown(n) %}{{ n }}{% if n > 0 %},{{ countdown(n - 1) }}{% endif %}{% endmacro %}
+        \\{% macro forever() %}{{ forever() }}{% endmacro %}
+    , null);
+    try eng.addTemplate("page.html",
+        \\{{ card("A <b>") }}|{{ card("B", class="wide", href="/b/") }}|{{ countdown(3) }}
+    , null);
+
+    const out = try eng.render(a, "page.html", Value.emptyMap(), null);
+    try std.testing.expectEqualStrings(
+        "<a class=\"card\" href=\"#\">A &lt;b&gt;</a>|<a class=\"wide\" href=\"/b/\">B</a>|3,2,1,0",
+        out,
+    );
+
+    var info: ErrorInfo = .{};
+    try eng.addTemplate("bad.html", "\n{{ card(1, nope=2) }}", null);
+    try std.testing.expectError(error.InvalidArguments, eng.render(a, "bad.html", Value.emptyMap(), &info));
+    try std.testing.expectEqual(@as(usize, 2), info.line);
+
+    try eng.addTemplate("loop.html", "{{ forever() }}", null);
+    try std.testing.expectError(error.MacroRecursion, eng.render(a, "loop.html", Value.emptyMap(), &info));
+
+    try std.testing.expectError(error.DuplicateBlock, eng.addTemplate("other.html", "{% macro card() %}{% endmacro %}", &info));
 }

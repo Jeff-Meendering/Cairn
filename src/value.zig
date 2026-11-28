@@ -336,6 +336,16 @@ pub const Value = union(enum) {
         };
     }
 
+    /// Like `asString`, but also renders scalars (numbers, booleans, dates) as text.
+    /// Front matter such as `title: 2024` or `tags: [2024]` should not silently vanish.
+    pub fn coerceString(self: Value, allocator: std.mem.Allocator) !?[]const u8 {
+        return switch (self) {
+            .string, .safe_string => |s| s,
+            .int_val, .float_val, .bool_val, .date => try self.toDisplayString(allocator),
+            .null_val, .list, .map => null,
+        };
+    }
+
     pub fn asBool(self: Value) ?bool {
         return switch (self) {
             .bool_val => |b| b,

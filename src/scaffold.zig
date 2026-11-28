@@ -5,11 +5,21 @@ const defaults = @import("defaults.zig");
 const content = @import("content.zig");
 const value_mod = @import("value.zig");
 
+const gitignore =
+    \\# Cairn build output
+    \\/public/
+    \\/.cairn-dev/
+    \\
+;
+
 pub fn newSite(allocator: std.mem.Allocator, io: std.Io, target_dir: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, target_dir);
     var dir = try fsutil.openDirPath(io, target_dir, .{ .iterate = true });
     defer dir.close(io);
+
+    // Never overwrite an existing site's configuration or content.
+    if (fsutil.pathExists(dir, io, "cairn.toml")) return error.PathAlreadyExists;
 
     const base_name = std.fs.path.basename(std.mem.trimEnd(u8, target_dir, "/\\"));
     const site_title = if (base_name.len > 0 and !std.mem.eql(u8, base_name, "."))
@@ -18,27 +28,26 @@ pub fn newSite(allocator: std.mem.Allocator, io: std.Io, target_dir: []const u8)
         try allocator.dupe(u8, "My Cairn Site");
 
     try dir.createDirPath(io, "content/blog");
-    try dir.createDirPath(io, "layouts/partials");
-    try dir.createDirPath(io, "layouts/shortcodes");
-    try dir.createDirPath(io, "static/css");
-    try dir.createDirPath(io, "data");
-    try dir.createDirPath(io, "themes");
+    try dir.createDirPath(io, "static");
 
     const sample_cfg = try config_mod.Config.sampleFile(site_title, allocator);
     try fsutil.writeFileCreatingParents(dir, io, "cairn.toml", sample_cfg);
+    if (!fsutil.pathExists(dir, io, ".gitignore")) {
+        try fsutil.writeFileCreatingParents(dir, io, ".gitignore", gitignore);
+    }
 
     const today = value_mod.Date.nowUtc(io);
     const date_str = try today.formatDate(allocator);
 
     const home_md = try std.fmt.allocPrint(allocator,
         \\+++
-        \\title = "{s}"
+        \\title = "Home"
         \\description = "Welcome to your new Cairn site."
         \\+++
         \\
         \\Welcome to **{s}** — built with Cairn, a fast single-binary static site generator written in Zig.
         \\
-    , .{ site_title, site_title });
+    , .{site_title});
     try fsutil.writeFileCreatingParents(dir, io, "content/_index.md", home_md);
 
     try fsutil.writeFileCreatingParents(dir, io, "content/blog/_index.md",
@@ -75,33 +84,55 @@ pub fn newSite(allocator: std.mem.Allocator, io: std.Io, target_dir: []const u8)
     , .{date_str});
     try fsutil.writeFileCreatingParents(dir, io, "content/blog/hello-cairn.md", first_post);
 
-    // Write clean starter layouts so users can immediately customize them
-    try fsutil.writeFileCreatingParents(dir, io, "layouts/baseof.html", defaults.baseof_html);
-    try fsutil.writeFileCreatingParents(dir, io, "layouts/index.html", defaults.index_html);
-    try fsutil.writeFileCreatingParents(dir, io, "layouts/list.html", defaults.list_html);
-    try fsutil.writeFileCreatingParents(dir, io, "layouts/single.html", defaults.single_html);
-    try fsutil.writeFileCreatingParents(dir, io, "layouts/partials/header.html", defaults.header_html);
-    try fsutil.writeFileCreatingParents(dir, io, "layouts/partials/footer.html", defaults.footer_html);
-    try fsutil.writeFileCreatingParents(dir, io, "static/css/style.css", defaults.default_style_css);
+    // No layouts are written: the built-in theme renders the site as is, and
+    // `cairn new layouts` copies it into the site when it is time to customise.
+}
+
+pub const EjectResult = struct { written: usize = 0, kept: usize = 0 };
+
+/// Copy the built-in theme (templates, shortcodes, CSS, search script) into the
+/// site so it can be edited. Files that already exist are left untouched.
+pub fn ejectTheme(io: std.Io, site_root: []const u8) !EjectResult {
+    var dir = try fsutil.openDirPath(io, site_root, .{ .iterate = true });
+    defer dir.close(io);
+
+    var result = EjectResult{};
+    var path_buf: [256]u8 = undefined;
+    for (defaults.default_templates) |tmpl| {
+        const path = try std.fmt.bufPrint(&path_buf, "layouts/{s}", .{tmpl.name});
+        try writeIfMissing(dir, io, path, tmpl.source, &result);
+    }
+    try writeIfMissing(dir, io, "static/css/style.css", defaults.default_style_css, &result);
+    try writeIfMissing(dir, io, "static/js/search.js", defaults.default_search_js, &result);
+    return result;
+}
+
+fn writeIfMissing(dir: std.Io.Dir, io: std.Io, path: []const u8, data: []const u8, result: *EjectResult) !void {
+    if (fsutil.pathExists(dir, io, path)) {
+        result.kept += 1;
+        return;
+    }
+    try fsutil.writeFileCreatingParents(dir, io, path, data);
+    result.written += 1;
 }
 
 pub fn newContent(allocator: std.mem.Allocator, io: std.Io, site_root: []const u8, raw_path: []const u8) ![]u8 {
     var clean = std.mem.trimStart(u8, raw_path, "/\\");
-    if (std.mem.startsWith(u8, clean, "content/")) {
-        clean = clean["content/".len..];
-    }
-    const rel_in_content = if (std.mem.endsWith(u8, clean, ".md"))
-        try allocator.dupe(u8, clean)
+    if (std.mem.startsWith(u8, clean, "content/")) clean = clean["content/".len..];
+
+    // Keep the new file inside content/ no matter what the argument looks like.
+    const normalized = (try content.cleanUrlPath(allocator, clean)) orelse return error.InvalidContentPath;
+    if (normalized.len == 0) return error.InvalidContentPath;
+    const rel_in_content = if (std.ascii.endsWithIgnoreCase(normalized, ".md"))
+        normalized
     else
-        try std.fmt.allocPrint(allocator, "{s}.md", .{clean});
+        try std.fmt.allocPrint(allocator, "{s}.md", .{normalized});
 
     const full_rel = try std.fs.path.join(allocator, &.{ "content", rel_in_content });
     var root_dir = try fsutil.openDirPath(io, site_root, .{ .iterate = true });
     defer root_dir.close(io);
 
-    if (fsutil.pathExists(root_dir, io, full_rel)) {
-        return error.PathAlreadyExists;
-    }
+    if (fsutil.pathExists(root_dir, io, full_rel)) return error.PathAlreadyExists;
 
     const stem = std.fs.path.stem(rel_in_content);
     const title_src = if (std.ascii.eqlIgnoreCase(stem, "index") or std.ascii.eqlIgnoreCase(stem, "_index"))
@@ -109,6 +140,11 @@ pub fn newContent(allocator: std.mem.Allocator, io: std.Io, site_root: []const u
     else
         stem;
     const title = try content.humanizeName(allocator, title_src);
+    var escaped_title: std.ArrayList(u8) = .empty;
+    for (title) |ch| {
+        if (ch == '"' or ch == '\\') try escaped_title.append(allocator, '\\');
+        try escaped_title.append(allocator, ch);
+    }
     const today = value_mod.Date.nowUtc(io);
     const date_str = try today.formatDate(allocator);
 
@@ -123,7 +159,7 @@ pub fn newContent(allocator: std.mem.Allocator, io: std.Io, site_root: []const u
         \\
         \\Write your content here.
         \\
-    , .{ title, date_str });
+    , .{ escaped_title.items, date_str });
 
     try fsutil.writeFileCreatingParents(root_dir, io, full_rel, body);
     return full_rel;
@@ -146,7 +182,22 @@ test "scaffold new site and new content" {
 
     var site_dir = try fsutil.openDirPath(io, base_path, .{});
     defer site_dir.close(io);
-    try site_dir.access(io, "cairn.toml", .{ .read = true });
-    try site_dir.access(io, "content/blog/second-article.md", .{ .read = true });
-    try site_dir.access(io, "layouts/baseof.html", .{ .read = true });
+    try site_dir.access(io, "cairn.toml", .{});
+    try site_dir.access(io, ".gitignore", .{});
+    try site_dir.access(io, "content/blog/second-article.md", .{});
+    // A new site carries no layouts until the theme is ejected; ejecting twice changes nothing.
+    try std.testing.expect(!fsutil.pathExists(site_dir, io, "layouts"));
+    const first = try ejectTheme(io, base_path);
+    try std.testing.expect(first.written >= 10 and first.kept == 0);
+    try site_dir.access(io, "layouts/baseof.html", .{});
+    try site_dir.access(io, "layouts/shortcodes/figure.html", .{});
+    try site_dir.access(io, "static/css/style.css", .{});
+    const second = try ejectTheme(io, base_path);
+    try std.testing.expectEqual(@as(usize, 0), second.written);
+    try std.testing.expectEqual(first.written, second.kept);
+
+    // Scaffolding into an existing site must not clobber it; paths must stay inside content/.
+    try std.testing.expectError(error.PathAlreadyExists, newSite(a, io, base_path));
+    try std.testing.expectError(error.PathAlreadyExists, newContent(a, io, base_path, "blog/second-article"));
+    try std.testing.expectError(error.InvalidContentPath, newContent(a, io, base_path, "../../escape.md"));
 }

@@ -111,7 +111,8 @@
     render(matches.map(m => m.item), terms);
   }
 
-  fetch('/search-index.json')
+  // The index URL is provided by the template so the search works under a sub-path.
+  fetch(input.dataset.searchIndex || '/search-index.json')
     .then(r => r.json())
     .then(data => {
       index = data;

@@ -44,7 +44,7 @@ pub fn main() void {
 - [x] Real TOML, YAML, and JSON parsers
 - [x] Compiled template engine with inheritance & filters
 - [x] CommonMark + GFM tables, task lists, and footnotes
-- [x] Parallel rendering & incremental manifest invalidation
+- [x] Parallel rendering & change-only output writes
 
 | Subsystem | Implementation | Allocation Strategy |
 | :--- | :---: | ---: |

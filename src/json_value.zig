@@ -91,9 +91,24 @@ pub fn appendJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, val: Va
     }
 }
 
+/// Bytes that cannot appear verbatim inside a JSON string.
+const json_needs_escape: [256]bool = blk: {
+    var table = [_]bool{false} ** 256;
+    for (0..0x20) |c| table[c] = true;
+    table['"'] = true;
+    table['\\'] = true;
+    break :blk table;
+};
+
 pub fn appendJsonString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    try out.append(allocator, '"');
-    for (s) |ch| {
+    try out.ensureUnusedCapacity(allocator, s.len + 2);
+    out.appendAssumeCapacity('"');
+    var start: usize = 0;
+    for (s, 0..) |ch, i| {
+        if (!json_needs_escape[ch]) continue;
+        // Copy the clean run before this byte in one go.
+        if (i > start) try out.appendSlice(allocator, s[start..i]);
+        start = i + 1;
         switch (ch) {
             '"' => try out.appendSlice(allocator, "\\\""),
             '\\' => try out.appendSlice(allocator, "\\\\"),
@@ -102,15 +117,10 @@ pub fn appendJsonString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s
             '\t' => try out.appendSlice(allocator, "\\t"),
             0x08 => try out.appendSlice(allocator, "\\b"),
             0x0C => try out.appendSlice(allocator, "\\f"),
-            else => {
-                if (ch < 0x20) {
-                    try out.print(allocator, "\\u{x:0>4}", .{ch});
-                } else {
-                    try out.append(allocator, ch);
-                }
-            },
+            else => try out.print(allocator, "\\u{x:0>4}", .{ch}),
         }
     }
+    if (start < s.len) try out.appendSlice(allocator, s[start..]);
     try out.append(allocator, '"');
 }
 
@@ -127,4 +137,12 @@ test "json parse and stringify round-trip" {
 
     const out = try stringify(a, val);
     try std.testing.expectEqualStrings("{\"name\":\"Cairn\",\"tags\":[\"fast\",\"zig\"],\"count\":42,\"ok\":true}", out);
+}
+
+test "json string escaping" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try appendJsonString(&out, gpa, "a\"b\\c\nd\x01e é");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001e é\"", out.items);
 }

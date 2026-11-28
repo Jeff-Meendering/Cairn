@@ -66,7 +66,7 @@ pub fn build(b: *std.Build) void {
             .os_tag = rt.os_tag,
             .abi = rt.abi,
         };
-        const rel_mod = b.addModule("cairn_rel", .{
+        const rel_mod = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = b.resolveTargetQuery(query),
             .optimize = .ReleaseFast,

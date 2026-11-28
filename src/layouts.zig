@@ -16,10 +16,12 @@ pub fn loadAll(
     site_root: []const u8,
     theme_name: ?[]const u8,
     base_url: []const u8,
+    base_path: []const u8,
     diagnostics: *Diagnostics,
 ) !LoadedTemplates {
     var engine = template.Engine.init(allocator);
     engine.base_url = base_url;
+    engine.base_path = base_path;
 
     // Collect raw template sources in override order:
     // 1. Built-in defaults
@@ -39,6 +41,15 @@ pub fn loadAll(
     const site_layouts = try std.fs.path.join(allocator, &.{ site_root, "layouts" });
     try loadDirInto(allocator, io, site_layouts, &sources);
 
+    // Directory iteration order varies by filesystem; sort so the hash is stable.
+    const ByName = struct {
+        keys: []const []const u8,
+        pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            return std.mem.order(u8, ctx.keys[a], ctx.keys[b]) == .lt;
+        }
+    };
+    sources.sort(ByName{ .keys = sources.keys() });
+
     var hasher = std.hash.Wyhash.init(0);
     var it = sources.iterator();
     while (it.next()) |entry| {
@@ -47,10 +58,14 @@ pub fn loadAll(
         hasher.update(entry.value_ptr.*);
         hasher.update(&.{0});
 
+        // Report every broken template in one pass instead of stopping at the first.
         var err_info: template.ErrorInfo = .{};
-        engine.addTemplate(entry.key_ptr.*, entry.value_ptr.*, &err_info) catch |err| {
-            try diagnostics.errAt("template-parse", err_info.template_name, err_info.line, err_info.column, err_info.message);
-            return err;
+        engine.addTemplate(entry.key_ptr.*, entry.value_ptr.*, &err_info) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                const display = try std.fmt.allocPrint(allocator, "layouts/{s}", .{err_info.template_name});
+                try diagnostics.errAt("template-parse", display, err_info.line, err_info.column, err_info.message);
+            },
         };
     }
 

@@ -1,6 +1,6 @@
 .{
     .name = .cairn,
-    .version = "0.5.0",
+    .version = "0.6.0",
     .fingerprint = 0x6b2fcd62cdada4dd,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
@@ -9,6 +9,8 @@
         "build.zig.zon",
         "src",
         "examples",
+        "tests",
+        "bench",
         "README.md",
     },
 }
