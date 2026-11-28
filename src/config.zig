@@ -45,6 +45,7 @@ pub const Config = struct {
     /// Max width for resized PNG/JPEG copies (0 = disabled).
     image_max_width: usize = 0,
     image_quality: usize = 82,
+    image_webp: bool = false,
     image_dimensions: bool = true,
     taxonomies: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
     menus: std.StringArrayHashMapUnmanaged([]MenuItem) = .empty,
@@ -229,13 +230,14 @@ fn basePathOf(base_url: []const u8) []const u8 {
 }
 
 const known_keys = [_][]const u8{
-    "author",         "base_url",         "baseURL",         "default_language",
-    "description",    "enable_robots",    "enable_rss",      "enable_search",
-    "enable_sitemap", "image_dimensions", "image_max_width", "image_quality",
-    "language",       "languageCode",     "languages",       "menu",
-    "menus",          "output_dir",       "paginate",        "params",
-    "publishDir",     "raw_html",         "search_max_kb",   "site_title",
-    "summary_length", "taxonomies",       "theme",           "title",
+    "author",         "base_url",         "baseURL",      "default_language",
+    "description",    "enable_robots",    "enable_rss",   "enable_search",
+    "enable_sitemap", "image_dimensions", "image_format", "image_max_width",
+    "image_quality",  "language",         "languageCode", "languages",
+    "menu",           "menus",            "output_dir",   "paginate",
+    "params",         "publishDir",       "raw_html",     "search_max_kb",
+    "site_title",     "summary_length",   "taxonomies",   "theme",
+    "title",
 };
 
 const Field = enum { string, int, boolean, table };
@@ -319,6 +321,13 @@ fn parseInto(allocator: std.mem.Allocator, contents: []const u8, cfg: *Config, d
     if (try getTyped(root, "enable_robots", .boolean, diagnostics)) |v| cfg.enable_robots = v.bool_val;
     if (try getTyped(root, "enable_search", .boolean, diagnostics)) |v| cfg.enable_search = v.bool_val;
     try parseIntRange(root, "image_max_width", 0, std.math.maxInt(u32), &cfg.image_max_width, diagnostics);
+    if (try getTyped(root, "image_format", .string, diagnostics)) |v| {
+        if (std.ascii.eqlIgnoreCase(v.string, "webp")) {
+            cfg.image_webp = true;
+        } else if (!std.ascii.eqlIgnoreCase(v.string, "original")) {
+            if (diagnostics) |diag| try diag.warnFmt("config-type", "cairn.toml", null, "image_format must be \"original\" or \"webp\"; ignoring '{s}'", .{v.string});
+        }
+    }
     try parseIntRange(root, "image_quality", 1, 100, &cfg.image_quality, diagnostics);
     if (try getTyped(root, "image_dimensions", .boolean, diagnostics)) |v| cfg.image_dimensions = v.bool_val;
     try parseIntRange(root, "search_max_kb", 0, std.math.maxInt(i64) / 1024, &cfg.search_max_kb, diagnostics);

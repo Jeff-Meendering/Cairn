@@ -254,7 +254,7 @@ pub fn convert(allocator: Allocator, bytes: []const u8, max_width: u32, quality:
     defer img.deinit(allocator);
 
     const out = if (format == .webp)
-        try webp.encode(allocator, img, quality)
+        try webp.encode(allocator, dropOpaqueAlpha(img), quality)
     else if (info.format == .png)
         try png.encode(allocator, dropOpaqueAlpha(img), bytes)
     else

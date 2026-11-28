@@ -6,7 +6,7 @@ const incremental = @import("incremental.zig");
 const pool_mod = @import("pool.zig");
 
 /// Bump when resizing or encoding changes to invalidate cached variants.
-const pipeline_version = 1;
+const pipeline_version = 2;
 
 pub const Variant = struct {
     url: []const u8,
@@ -21,8 +21,10 @@ pub const Job = struct {
     rel: []const u8,
     dest_path: []const u8,
     url: []const u8,
+    /// 0 keeps the source width.
     width: u32,
     quality: u8,
+    format: image.OutputFormat,
     hash: u64,
     status: Status = .pending,
     failure: ?anyerror = null,
@@ -151,15 +153,19 @@ pub const Pipeline = struct {
     }
 
     pub fn resized(self: *Pipeline, path: []const u8, max_width: u32) !?Variant {
-        return self.resizedImpl(path, max_width, true);
+        return self.variant(path, max_width, .same);
     }
 
-    /// Like `resized`, but without logging missing paths as template errors.
-    pub fn resizedQuiet(self: *Pipeline, path: []const u8, max_width: u32) !?Variant {
-        return self.resizedImpl(path, max_width, false);
+    pub fn variant(self: *Pipeline, path: []const u8, max_width: u32, format: image.OutputFormat) !?Variant {
+        return self.variantImpl(path, max_width, format, true);
     }
 
-    fn resizedImpl(self: *Pipeline, path: []const u8, max_width: u32, record_unknown: bool) !?Variant {
+    /// Like `variant`, but without logging missing paths as template errors.
+    pub fn variantQuiet(self: *Pipeline, path: []const u8, max_width: u32, format: image.OutputFormat) !?Variant {
+        return self.variantImpl(path, max_width, format, false);
+    }
+
+    fn variantImpl(self: *Pipeline, path: []const u8, max_width: u32, format: image.OutputFormat, record_unknown: bool) !?Variant {
         self.mutex.lockUncancelable(self.io);
         const found = self.findSource(path) orelse {
             if (record_unknown and !self.unknown.contains(path)) {
@@ -175,40 +181,51 @@ pub const Pipeline = struct {
 
         const meta = self.probeUnlocked(url) orelse return .{ .url = url, .width = 0, .height = 0 };
         const original = Variant{ .url = url, .width = meta.width, .height = meta.height };
-        if (max_width == 0 or meta.width <= max_width) return original;
         if (meta.format != .png and meta.format != .jpeg) return original;
+        const shrink = max_width != 0 and meta.width > max_width;
+        if (!shrink and format == .same) return original;
         image.checkDims(meta.width, meta.height) catch return original;
+        const width = if (shrink) max_width else meta.width;
+        if (format == .webp and (width > image.webp.max_side or meta.height > image.webp.max_side)) return original;
 
         const ext = std.fs.path.extension(source_copy.dest_path);
         const stem = source_copy.dest_path[0 .. source_copy.dest_path.len - ext.len];
+        const out_ext = if (format == .webp) ".webp" else ext;
         var dest_buf: [1024]u8 = undefined;
-        const dest_probe = std.fmt.bufPrint(&dest_buf, "{s}.{d}w{s}", .{ stem, max_width, ext }) catch null;
+        const dest_probe = (if (shrink)
+            std.fmt.bufPrint(&dest_buf, "{s}.{d}w{s}", .{ stem, width, out_ext })
+        else
+            std.fmt.bufPrint(&dest_buf, "{s}{s}", .{ stem, out_ext })) catch null;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
         const a = self.arena.allocator();
-        const dest_key = dest_probe orelse try std.fmt.allocPrint(a, "{s}.{d}w{s}", .{ stem, max_width, ext });
+        const dest_key = dest_probe orelse if (shrink)
+            try std.fmt.allocPrint(a, "{s}.{d}w{s}", .{ stem, width, out_ext })
+        else
+            try std.fmt.allocPrint(a, "{s}{s}", .{ stem, out_ext });
         const gop = try self.jobs.getOrPut(a, dest_key);
         if (!gop.found_existing) {
             const owned_dest = if (dest_probe != null) try a.dupe(u8, dest_key) else dest_key;
             gop.key_ptr.* = owned_dest;
             var hasher = std.hash.Wyhash.init(pipeline_version);
             hasher.update(std.mem.asBytes(&source_copy.hash));
-            hasher.update(std.mem.asBytes(&max_width));
-            hasher.update(&.{self.quality});
+            hasher.update(std.mem.asBytes(&width));
+            hasher.update(&.{ self.quality, @intFromEnum(format) });
             gop.value_ptr.* = .{
                 .root = source_copy.root,
                 .rel = source_copy.rel,
                 .dest_path = owned_dest,
                 .url = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.base_path, owned_dest }),
-                .width = max_width,
+                .width = if (shrink) width else 0,
                 .quality = self.quality,
+                .format = format,
                 .hash = hasher.final(),
             };
         }
-        const height: u32 = @intCast(@max(1, (@as(u64, meta.height) * max_width + meta.width / 2) / meta.width));
-        return .{ .url = gop.value_ptr.url, .width = max_width, .height = height };
+        const height: u32 = if (shrink) @intCast(@max(1, (@as(u64, meta.height) * width + meta.width / 2) / meta.width)) else meta.height;
+        return .{ .url = gop.value_ptr.url, .width = width, .height = height };
     }
 
     pub fn run(self: *Pipeline, workers: *pool_mod.Pool, out_dir: std.Io.Dir, manifest: *const incremental.Manifest, force: bool) void {
@@ -246,12 +263,12 @@ const RunCtx = struct {
         defer dir.close(self.io);
         const bytes = try fsutil.readFileAlloc(dir, self.io, job.rel, a, 256 * 1024 * 1024);
 
-        const resized = image.resizeToWidth(a, bytes, job.width, job.quality) catch |err| switch (err) {
+        const converted = image.convert(a, bytes, job.width, job.quality, job.format) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // Publish the original on unsupported/corrupt images so links keep working.
             error.InvalidImage, error.Unsupported, error.ImageTooLarge => null,
         };
-        if (resized) |out| {
+        if (converted) |out| {
             try fsutil.writeFileCreatingParents(self.out_dir, self.io, job.dest_path, out.bytes);
             job.status = .written;
         } else {
@@ -299,15 +316,29 @@ test "pipeline registers variants and reports dimensions" {
     try std.testing.expect((try pipeline.resized("missing.png", 16)) == null);
     try std.testing.expectEqual(@as(usize, 1), pipeline.unknown.count());
 
+    const webp_same = (try pipeline.variant("img/wide.png", 0, .webp)).?;
+    try std.testing.expectEqualStrings("/base/img/wide.webp", webp_same.url);
+    try std.testing.expectEqual(@as(u32, 64), webp_same.width);
+    const webp_small = (try pipeline.variant("img/wide.png", 20, .webp)).?;
+    try std.testing.expectEqualStrings("/base/img/wide.20w.webp", webp_small.url);
+    try std.testing.expectEqual(@as(u32, 10), webp_small.height);
+    try std.testing.expectEqual(@as(usize, 3), pipeline.jobs.count());
+
     // Running the job writes a real, smaller image.
     var workers = try pool_mod.Pool.init(gpa, 2);
     defer workers.deinit();
     const manifest = incremental.Manifest{};
     pipeline.run(&workers, tmp.dir, &manifest, false);
-    try std.testing.expectEqual(Status.written, pipeline.jobs.values()[0].status);
+    for (pipeline.jobs.values()) |job| try std.testing.expectEqual(Status.written, job.status);
     const written = try fsutil.readFileAlloc(tmp.dir, io, "img/wide.16w.png", gpa, 1 << 20);
     defer gpa.free(written);
     const meta = image.probe(written).?;
     try std.testing.expectEqual(@as(u32, 16), meta.width);
     try std.testing.expectEqual(@as(u32, 8), meta.height);
+
+    const webp_bytes = try fsutil.readFileAlloc(tmp.dir, io, "img/wide.20w.webp", gpa, 1 << 20);
+    defer gpa.free(webp_bytes);
+    const webp_meta = image.probe(webp_bytes).?;
+    try std.testing.expectEqual(image.Format.webp, webp_meta.format);
+    try std.testing.expectEqual(@as(u32, 20), webp_meta.width);
 }

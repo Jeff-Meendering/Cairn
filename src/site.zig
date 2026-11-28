@@ -202,7 +202,8 @@ fn templateFunctionHook(
         const raw = args[0].asString() orelse return .null_val;
         if (html.isExternalUrl(raw)) return try imageValue(allocator, .{ .url = raw, .width = 0, .height = 0 });
         const width: u32 = if (is_resize and args.len >= 2) std.math.cast(u32, args[1].asInt() orelse 0) orelse 0 else 0;
-        if (try hook.images.resized(raw, width)) |variant| return try imageValue(allocator, variant);
+        const as_webp = is_resize and args.len >= 3 and std.ascii.eqlIgnoreCase(args[2].asString() orelse "", "webp");
+        if (try hook.images.variant(raw, width, if (as_webp) .webp else .same)) |variant| return try imageValue(allocator, variant);
         const url = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_path, std.mem.trimStart(u8, raw, "/") });
         return try imageValue(allocator, .{ .url = url, .width = 0, .height = 0 });
     }
@@ -382,8 +383,10 @@ fn resolveLink(ctx: ?*anyopaque, allocator: std.mem.Allocator, url: []const u8, 
     const config = &state.site.config;
     const published = rewritten orelse url;
     const cut = std.mem.indexOfAny(u8, published, "?#") orelse published.len;
-    const variant: ?images.Variant = if (config.image_max_width > 0)
-        try state.images.resizedQuiet(published, std.math.cast(u32, config.image_max_width) orelse std.math.maxInt(u32))
+    const path_part = published[0..cut];
+    const as_webp = config.image_webp and (std.ascii.endsWithIgnoreCase(path_part, ".jpg") or std.ascii.endsWithIgnoreCase(path_part, ".jpeg"));
+    const variant: ?images.Variant = if (config.image_max_width > 0 or as_webp)
+        try state.images.variantQuiet(published, std.math.cast(u32, config.image_max_width) orelse std.math.maxInt(u32), if (as_webp) .webp else .same)
     else
         state.images.info(published);
     if (variant) |v| {
@@ -1511,6 +1514,22 @@ test "images: intrinsic dimensions, automatic resizing, resize() in templates" {
     try std.testing.expectEqual(@as(u32, 60), resized.height);
     try std.testing.expect(t.exists("post/photo.jpg"));
     try std.testing.expectEqual(@as(usize, 2), s2.images);
+
+    try t.write("cairn.toml", "title = \"T\"\nimage_format = \"webp\"\n");
+    var d4 = Diagnostics.init(a);
+    _ = try t.build(&d4, .{});
+    try std.testing.expectEqualStrings("", try d4.format(a));
+    const page4 = try t.read("post/index.html");
+    try expectContains(page4, "<img src=\"/post/photo.webp\" alt=\"Photo\" width=\"300\" style=\"aspect-ratio:300/150\"");
+    try expectContains(page4, "<img src=\"/img/logo.png\" alt=\"Logo\"");
+    const webp_meta = image.probe(try t.read("post/photo.webp")).?;
+    try std.testing.expectEqual(image.Format.webp, webp_meta.format);
+    try std.testing.expectEqual(@as(u32, 300), webp_meta.width);
+    try std.testing.expect(!t.exists("post/photo.120w.jpg"));
+
+    try t.write("cairn.toml", "title = \"T\"\nimage_max_width = 120\n");
+    var d5 = Diagnostics.init(a);
+    _ = try t.build(&d5, .{});
 
     try t.write("content/post/index.md", "---\ntitle: Post\n---\n![Photo](photo.jpg)\n\n![Logo](/img/logo.png)\n\nMore text.\n");
     var d3 = Diagnostics.init(a);
