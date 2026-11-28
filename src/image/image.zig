@@ -1,6 +1,7 @@
-//! Image probing, decoding, resizing and re-encoding for PNG and JPEG in pure
-//! Zig. Everything returned is owned by the allocator that was passed in; all
-//! internal scratch memory is released before returning.
+//! Image probing, decoding, resizing and re-encoding for PNG and JPEG, plus
+//! lossy WebP output, in pure Zig. Everything returned is owned by the
+//! allocator that was passed in; all internal scratch memory is released
+//! before returning.
 //!
 //! Errors: `InvalidImage` (corrupt or truncated data), `Unsupported` (a valid
 //! file using a feature this module does not implement, e.g. CMYK JPEG),
@@ -12,6 +13,7 @@ const Allocator = std.mem.Allocator;
 
 pub const png = @import("png.zig");
 pub const jpeg = @import("jpeg.zig");
+pub const webp = @import("webp.zig");
 const resampler = @import("resize.zig");
 
 pub const max_side = 16384;
@@ -204,17 +206,38 @@ pub fn encodePng(allocator: Allocator, img: Image) Error![]u8 {
     return png.encode(allocator, img, null);
 }
 
-/// Decode -> scale down so the displayed width is `max_width` (keeping the
-/// aspect ratio, never upscaling) -> re-encode in the source format. Returns
-/// null when the source is already narrow enough or is not a PNG/JPEG.
-/// The output is upright (EXIF orientation baked in) and keeps the source's
-/// colour profile (JPEG ICC; PNG iCCP/sRGB/gAMA/cHRM); other metadata is dropped.
+/// Lossy WebP (VP8) in a RIFF container; `quality` is 0-100 on libwebp's
+/// scale. Gray and RGB are encoded directly. RGBA keeps its transparency in
+/// an extended (VP8X) container with an ALPH chunk, unless every pixel is
+/// opaque. At most 16383 pixels per side.
+pub fn encodeWebp(allocator: Allocator, img: Image, quality: u8) Error![]u8 {
+    return webp.encode(allocator, img, quality);
+}
+
+pub const OutputFormat = enum { same, webp };
+
+/// `convert` that keeps the source format: null when the source is already
+/// narrow enough (or `max_width` is 0) or is not a PNG/JPEG.
 pub fn resizeToWidth(allocator: Allocator, bytes: []const u8, max_width: u32, quality: u8) Error!?Resized {
+    return convert(allocator, bytes, max_width, quality, .same);
+}
+
+/// Decode -> scale down so the displayed width is at most `max_width`
+/// (keeping the aspect ratio; 0 keeps the size; never upscaling) -> encode as
+/// `format`. Returns null when there is nothing to do (`.same` and already
+/// narrow enough) or the source is not a PNG/JPEG.
+/// The output is upright (EXIF orientation baked in). In the source format it
+/// keeps the colour profile (JPEG ICC; PNG iCCP/sRGB/gAMA/cHRM); WebP output
+/// carries no profile. Other metadata is dropped.
+pub fn convert(allocator: Allocator, bytes: []const u8, max_width: u32, quality: u8, format: OutputFormat) Error!?Resized {
     const info = probe(bytes) orelse return null;
     if (info.format != .png and info.format != .jpeg) return null;
-    if (max_width == 0 or info.width <= max_width) return null;
+    const shrink = max_width != 0 and info.width > max_width;
+    if (!shrink and format == .same) return null;
     try checkDims(info.width, info.height);
-    const new_height: u32 = @intCast(@max(1, (@as(u64, info.height) * max_width + info.width / 2) / info.width));
+    const new_width = if (shrink) max_width else info.width;
+    const new_height: u32 = if (shrink) @intCast(@max(1, (@as(u64, info.height) * max_width + info.width / 2) / info.width)) else info.height;
+    if (format == .webp and (new_width > webp.max_side or new_height > webp.max_side)) return error.ImageTooLarge;
 
     var orientation: u8 = 1;
     var img: Image = undefined;
@@ -223,13 +246,13 @@ pub fn resizeToWidth(allocator: Allocator, bytes: []const u8, max_width: u32, qu
     } else {
         // Let the decoder shed whole octaves in the DCT domain; what is left
         // for the resampler is a reduction of less than 2x.
-        const d = try jpeg.decode(allocator, bytes, @intCast(@min(8, info.width / max_width)));
+        const d = try jpeg.decode(allocator, bytes, @intCast(@min(8, info.width / new_width)));
         img = d.image;
         orientation = d.orientation;
     }
     // The resize happens in the stored frame, before the image is turned upright.
-    const tw = if (orientation >= 5) new_height else max_width;
-    const th = if (orientation >= 5) max_width else new_height;
+    const tw = if (orientation >= 5) new_height else new_width;
+    const th = if (orientation >= 5) new_width else new_height;
     if (img.width != tw or img.height != th) {
         const scaled = resampler.resize(allocator, img, tw, th);
         img.deinit(allocator);
@@ -238,11 +261,13 @@ pub fn resizeToWidth(allocator: Allocator, bytes: []const u8, max_width: u32, qu
     img = try orient(allocator, img, orientation);
     defer img.deinit(allocator);
 
-    const out = if (info.format == .png)
+    const out = if (format == .webp)
+        try webp.encode(allocator, dropOpaqueAlpha(img), quality)
+    else if (info.format == .png)
         try png.encode(allocator, dropOpaqueAlpha(img), bytes)
     else
         try jpeg.encode(allocator, img, quality, bytes);
-    return .{ .bytes = out, .width = max_width, .height = new_height, .format = info.format };
+    return .{ .bytes = out, .width = new_width, .height = new_height, .format = if (format == .webp) .webp else info.format };
 }
 
 /// A view of `img` without its alpha channel when every pixel is opaque

@@ -1,8 +1,9 @@
 //! Tests for src/image/. Fixtures live in tests/images/ (see generate.py
 //! there) and are read at run time, so run from the repository root:
 //!     zig test src/image_test.zig
-//! Expected values were derived with Pillow when the fixtures were generated;
-//! nothing here needs Python.
+//! Expected values were derived with Pillow when the fixtures were generated
+//! (and, for WebP, when the encoder's output was last verified); nothing here
+//! needs Python.
 const std = @import("std");
 const image = @import("image/image.zig");
 const testing = std.testing;
@@ -484,9 +485,11 @@ const all_fixtures = [_][]const u8{
 fn consume(bytes: []const u8) void {
     _ = image.probe(bytes);
     if (image.decode(gpa, bytes)) |img| img.deinit(gpa) else |_| {}
-    if (image.resizeToWidth(gpa, bytes, 9, 70)) |out| {
-        if (out) |r| gpa.free(r.bytes);
-    } else |_| {}
+    for ([_]image.OutputFormat{ .same, .webp }) |format| {
+        if (image.convert(gpa, bytes, 9, 70, format)) |out| {
+            if (out) |r| gpa.free(r.bytes);
+        } else |_| {}
+    }
 }
 
 test "truncated files are rejected cleanly" {
@@ -547,6 +550,7 @@ fn decodeAndResize(allocator: std.mem.Allocator, bytes: []const u8) !void {
     const img = try image.decode(allocator, bytes);
     img.deinit(allocator);
     if (try image.resizeToWidth(allocator, bytes, 10, 80)) |out| allocator.free(out.bytes);
+    if (try image.convert(allocator, bytes, 10, 80, .webp)) |out| allocator.free(out.bytes);
 }
 
 test "allocation failures propagate without leaking" {
@@ -554,5 +558,315 @@ test "allocation failures propagate without leaking" {
         const bytes = try fixture(name);
         defer gpa.free(bytes);
         try testing.checkAllAllocationFailures(gpa, decodeAndResize, .{bytes});
+    }
+}
+
+// ───────────────────────────── WebP ─────────────────────────────
+
+/// The payload of the first chunk of this kind in a RIFF/WEBP file, after
+/// checking that the RIFF size is right and every chunk is in bounds and
+/// padded to an even length.
+fn webpChunk(bytes: []const u8, kind: *const [4]u8) !?[]const u8 {
+    try testing.expect(bytes.len >= 12 and bytes.len % 2 == 0);
+    try testing.expectEqualStrings("RIFF", bytes[0..4]);
+    try testing.expectEqual(bytes.len - 8, std.mem.readInt(u32, bytes[4..8], .little));
+    try testing.expectEqualStrings("WEBP", bytes[8..12]);
+    var found: ?[]const u8 = null;
+    var at: usize = 12;
+    while (at < bytes.len) {
+        try testing.expect(at + 8 <= bytes.len);
+        const size = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
+        try testing.expect(at + 8 + size <= bytes.len);
+        if (found == null and std.mem.eql(u8, bytes[at..][0..4], kind)) found = bytes[at + 8 ..][0..size];
+        at += 8 + size + (size & 1);
+    }
+    try testing.expectEqual(bytes.len, at);
+    return found;
+}
+
+/// Parses the container and the VP8 frame header back out of an encoding.
+fn expectWebp(bytes: []const u8, width: u32, height: u32, alpha: bool) !void {
+    try testing.expectEqual(image.Info{ .format = .webp, .width = width, .height = height }, image.probe(bytes).?);
+    const frame = (try webpChunk(bytes, "VP8 ")).?;
+    const tag = std.mem.readInt(u24, frame[0..3], .little);
+    try testing.expectEqual(0b10000, tag & 0b11111); // key frame, version 0, shown
+    try testing.expect(tag >> 5 > 0 and 10 + (tag >> 5) < frame.len); // the first partition, then tokens
+    try testing.expectEqualSlices(u8, "\x9D\x01\x2A", frame[3..6]);
+    try testing.expectEqual(width, std.mem.readInt(u16, frame[6..8], .little)); // 14 bits; no upscaling
+    try testing.expectEqual(height, std.mem.readInt(u16, frame[8..10], .little));
+    const extended = try webpChunk(bytes, "VP8X");
+    const alph = try webpChunk(bytes, "ALPH");
+    try testing.expectEqual(alpha, extended != null);
+    try testing.expectEqual(alpha, alph != null);
+    if (!alpha) return testing.expectEqualStrings("VP8 ", bytes[12..16]);
+    try testing.expectEqualStrings("VP8X", bytes[12..16]);
+    try testing.expectEqual(10, extended.?.len);
+    try testing.expectEqual(0x10, std.mem.readInt(u32, extended.?[0..4], .little)); // just the alpha flag
+    try testing.expectEqual(width - 1, std.mem.readInt(u24, extended.?[4..7], .little));
+    try testing.expectEqual(height - 1, std.mem.readInt(u24, extended.?[7..10], .little));
+    try testing.expect(@intFromPtr(alph.?.ptr) < @intFromPtr(frame.ptr));
+    const header = alph.?[0]; // reserved, pre-processing, filter, compression: two bits each
+    try testing.expect(header & 0xF0 == 0 and header & 3 <= 1);
+    if (header & 3 == 0) try testing.expectEqual(1 + @as(usize, width) * height, alph.?.len);
+}
+
+test "webp output is a well-formed riff file around a vp8 key frame" {
+    for ([_]u8{ 1, 3, 4 }) |channels| for ([_][2]u32{ .{ 1, 1 }, .{ 16, 16 }, .{ 17, 33 }, .{ 67, 41 }, .{ 300, 2 }, .{ 5, 130 } }) |size| {
+        const src = try synthetic(size[0], size[1], channels);
+        defer src.deinit(gpa);
+        for ([_]u8{ 0, 75, 100 }) |quality| {
+            const bytes = try image.encodeWebp(gpa, src, quality);
+            defer gpa.free(bytes);
+            try expectWebp(bytes, size[0], size[1], channels == 4); // the synthetic alpha is never all opaque
+        }
+    };
+
+    // Opaque RGBA needs no alpha: it is written exactly like RGB.
+    const rgb = try synthetic(40, 30, 3);
+    defer rgb.deinit(gpa);
+    const rgba: Image = .{ .width = 40, .height = 30, .channels = 4, .pixels = try gpa.alloc(u8, 40 * 30 * 4) };
+    defer rgba.deinit(gpa);
+    for (0..40 * 30) |i| rgba.pixels[i * 4 ..][0..4].* = rgb.pixels[i * 3 ..][0..3].* ++ .{255};
+    const plain = try image.encodeWebp(gpa, rgb, 80);
+    defer gpa.free(plain);
+    const opaque_alpha = try image.encodeWebp(gpa, rgba, 80);
+    defer gpa.free(opaque_alpha);
+    try testing.expectEqualSlices(u8, plain, opaque_alpha);
+    const clamped = try image.encodeWebp(gpa, rgb, 255); // quality stops at 100
+    defer gpa.free(clamped);
+    const best = try image.encodeWebp(gpa, rgb, 100);
+    defer gpa.free(best);
+    try testing.expectEqualSlices(u8, best, clamped);
+
+    // The largest sides a VP8 frame can have.
+    const line = try gpa.alloc(u8, 16383);
+    defer gpa.free(line);
+    for (line, 0..) |*p, i| p.* = @truncate(i * 7);
+    for ([_][2]u32{ .{ 16383, 1 }, .{ 1, 16383 } }) |size| {
+        const bytes = try image.encodeWebp(gpa, .{ .width = size[0], .height = size[1], .channels = 1, .pixels = line }, 60);
+        defer gpa.free(bytes);
+        try expectWebp(bytes, size[0], size[1], false);
+    }
+}
+
+const WebpVariant = enum {
+    plain,
+    /// No room for 4x4 prediction modes in the first partition.
+    no_4x4,
+    /// Tokens do not fit in memory: count first, then code in batches.
+    small_buffer,
+
+    fn limits(v: WebpVariant) image.webp.Limits {
+        return switch (v) {
+            .plain => .{},
+            .no_4x4 => .{ .mode_budget = 0 },
+            .small_buffer => .{ .token_buffer = 500 },
+        };
+    }
+};
+
+/// Encodings pinned byte for byte: fixture, quality, variant, length, CRC-32.
+/// There is no WebP decoder here, so each of these was decoded with libwebp
+/// (through Pillow) and ImageMagick and compared with its source. After any
+/// change to the encoder, verify the new output the same way before pinning it:
+///     mkdir -p /tmp/webp && WEBP_OUT=/tmp/webp zig test src/image_test.zig --test-filter "webp helper"
+///     python3 tests/images/generate.py verify-webp /tmp/webp
+/// The helper prints this table; the script decodes every file it wrote.
+const webp_golden = [_]struct { []const u8, u8, WebpVariant, usize, u32 }{
+    .{ "photo.lanczos96.png", 75, .plain, 930, 0x0d5c803e },
+    .{ "photo.lanczos96.png", 30, .plain, 536, 0x84404701 },
+    .{ "photo.lanczos96.png", 100, .plain, 3916, 0x51423b04 },
+    .{ "photo.lanczos96.png", 75, .no_4x4, 1116, 0x54f441cf },
+    .{ "photo.lanczos96.png", 75, .small_buffer, 932, 0x745a4273 },
+    .{ "rgb8.png", 90, .plain, 468, 0x82e95e8d },
+    .{ "rgba8.png", 60, .plain, 272, 0xeff3cbe2 },
+    .{ "ga8.png", 85, .small_buffer, 282, 0x097a425b },
+    .{ "gray8.png", 50, .plain, 136, 0x6bdec68e },
+    .{ "screenshot.png", 80, .plain, 11072, 0x567c99e3 },
+    .{ "rgb8_adam7_1x1.png", 75, .plain, 60, 0x50fe80e0 },
+    .{ "rgb8_adam7_9x3.png", 0, .plain, 50, 0x9a8e92d5 },
+};
+
+test "webp encoding is deterministic and matches the verified output" {
+    var plain_partition: usize = 0;
+    for (webp_golden) |case| {
+        errdefer std.debug.print("{s} at quality {d} ({s}): see the comment on webp_golden\n", .{ case[0], case[1], @tagName(case[2]) });
+        const src = try decodeFixture(case[0]);
+        defer src.deinit(gpa);
+        const bytes = try image.webp.encodeWith(gpa, src, case[1], case[2].limits());
+        defer gpa.free(bytes);
+        try expectWebp(bytes, src.width, src.height, src.channels == 4);
+        try testing.expectEqual(case[3], bytes.len);
+        try testing.expectEqual(case[4], std.hash.Crc32.hash(bytes));
+        if (case[2] == .plain) {
+            const again = try image.encodeWebp(gpa, src, case[1]);
+            defer gpa.free(again);
+            try testing.expectEqualSlices(u8, bytes, again);
+        }
+        // Without 4x4 modes the first partition shrinks (and the tokens grow).
+        const partition = std.mem.readInt(u24, (try webpChunk(bytes, "VP8 ")).?[0..3], .little) >> 5;
+        if (case[1] == 75 and case[2] == .plain) plain_partition = partition;
+        if (case[2] == .no_4x4) try testing.expect(partition < plain_partition);
+    }
+}
+
+test "webp size follows quality and undercuts jpeg" {
+    const photo = try decodeFixture("photo.jpg");
+    defer photo.deinit(gpa);
+    var last: usize = 0;
+    for ([_]u8{ 0, 20, 40, 60, 75, 90, 100 }) |quality| {
+        const bytes = try image.encodeWebp(gpa, photo, quality);
+        defer gpa.free(bytes);
+        try expectWebp(bytes, 240, 180, false);
+        try testing.expect(bytes.len > last);
+        last = bytes.len;
+        const jpg = try image.encodeJpeg(gpa, photo, quality);
+        defer gpa.free(jpg);
+        if (verbose) std.debug.print("photo q{d}: webp {d} bytes, jpeg {d} bytes\n", .{ quality, bytes.len, jpg.len });
+        if (quality == 75) try testing.expect(bytes.len * 3 < jpg.len * 2);
+    }
+
+    // One flat colour: nearly nothing but headers and skipped macroblocks.
+    const flat: Image = .{ .width = 640, .height = 480, .channels = 3, .pixels = try gpa.alloc(u8, 640 * 480 * 3) };
+    defer flat.deinit(gpa);
+    for (0..640 * 480) |i| flat.pixels[i * 3 ..][0..3].* = .{ 37, 99, 235 };
+    const bytes = try image.encodeWebp(gpa, flat, 75);
+    defer gpa.free(bytes);
+    try expectWebp(bytes, 640, 480, false);
+    try testing.expect(bytes.len < 800);
+}
+
+test "convert re-encodes png and jpeg as webp" {
+    // JPEG -> WebP with a downscale, against the same resize kept as JPEG.
+    const jpg = try fixture("photo.jpg");
+    defer gpa.free(jpg);
+    const small = (try image.convert(gpa, jpg, 96, 80, .webp)).?;
+    defer gpa.free(small.bytes);
+    try testing.expectEqual(image.Format.webp, small.format);
+    try testing.expectEqual(96, small.width);
+    try testing.expectEqual(72, small.height);
+    try expectWebp(small.bytes, 96, 72, false);
+    const as_jpeg = (try image.resizeToWidth(gpa, jpg, 96, 80)).?;
+    defer gpa.free(as_jpeg.bytes);
+    try testing.expect(small.bytes.len < as_jpeg.bytes.len);
+    // Unlike a same-format resize, a conversion happens even when nothing shrinks.
+    for ([_]u32{ 0, 240, 5000 }) |max_width| {
+        const full = (try image.convert(gpa, jpg, max_width, 80, .webp)).?;
+        defer gpa.free(full.bytes);
+        try testing.expectEqual(image.Format.webp, full.format);
+        try expectWebp(full.bytes, 240, 180, false);
+        try testing.expectEqual(null, try image.convert(gpa, jpg, max_width, 80, .same));
+    }
+    // `.same` is resizeToWidth.
+    const same = (try image.convert(gpa, jpg, 96, 80, .same)).?;
+    defer gpa.free(same.bytes);
+    try testing.expectEqual(image.Format.jpeg, same.format);
+    try testing.expectEqualSlices(u8, as_jpeg.bytes, same.bytes);
+
+    // Transparency survives in an ALPH chunk; an opaque RGBA source needs none.
+    const translucent = try fixture("rgba8.png");
+    defer gpa.free(translucent);
+    for ([_]u32{ 0, 16 }) |max_width| {
+        const out = (try image.convert(gpa, translucent, max_width, 80, .webp)).?;
+        defer gpa.free(out.bytes);
+        try testing.expectEqual(@as(u32, if (max_width == 0) 32 else 16), out.width);
+        try expectWebp(out.bytes, out.width, out.height, true);
+    }
+    const opaque_png = try fixture("wide.png");
+    defer gpa.free(opaque_png);
+    const out = (try image.convert(gpa, opaque_png, 20, 80, .webp)).?;
+    defer gpa.free(out.bytes);
+    try expectWebp(out.bytes, 20, 15, false);
+
+    // A rotated JPEG is measured as displayed and comes out upright.
+    const rotated = try fixture("exif6.jpg");
+    defer gpa.free(rotated);
+    for ([_][3]u32{ .{ 0, 13, 21 }, .{ 6, 6, 10 } }) |want| {
+        const upright = (try image.convert(gpa, rotated, want[0], 85, .webp)).?;
+        defer gpa.free(upright.bytes);
+        try testing.expectEqual(want[1], upright.width);
+        try expectWebp(upright.bytes, want[1], want[2], false);
+    }
+
+    // Other formats are left alone.
+    try testing.expectEqual(null, try image.convert(gpa, "not an image", 10, 85, .webp));
+    for ([_][]const u8{ "tiny.gif", "lossy.webp", "sized.svg" }) |name| {
+        const other = try fixture(name);
+        defer gpa.free(other);
+        try testing.expectEqual(null, try image.convert(gpa, other, 4, 85, .webp));
+    }
+}
+
+test "webp reports what it cannot encode" {
+    const px = [_]u8{ 1, 2, 3, 4 } ** 4;
+    try testing.expectError(error.InvalidImage, image.encodeWebp(gpa, .{ .width = 0, .height = 4, .channels = 1, .pixels = @constCast(&px) }, 75));
+    try testing.expectError(error.InvalidImage, image.encodeWebp(gpa, .{ .width = 2, .height = 2, .channels = 2, .pixels = @constCast(&px) }, 75));
+    try testing.expectError(error.InvalidImage, image.encodeWebp(gpa, .{ .width = 3, .height = 2, .channels = 3, .pixels = @constCast(&px) }, 75));
+    try testing.expectError(error.ImageTooLarge, image.encodeWebp(gpa, .{ .width = 16384, .height = 1, .channels = 1, .pixels = @constCast(&([_]u8{0} ** 16384)) }, 75));
+
+    const cmyk = try fixture("cmyk.jpg");
+    defer gpa.free(cmyk);
+    try testing.expectError(error.Unsupported, image.convert(gpa, cmyk, 4, 80, .webp));
+    const jpg = try fixture("base420.jpg");
+    defer gpa.free(jpg);
+    const sof = std.mem.indexOf(u8, jpg, "\xFF\xC0").?;
+    std.mem.writeInt(u16, jpg[sof + 5 ..][0..2], 20000, .big);
+    try testing.expectError(error.ImageTooLarge, image.convert(gpa, jpg, 16, 80, .webp));
+    // 16384 pixels is one more than a VP8 frame can be wide: refused before
+    // decoding when the size is kept, and decoded (here: found truncated) when it shrinks.
+    const png = try fixture("rgb8.png");
+    defer gpa.free(png);
+    std.mem.writeInt(u32, png[16..20], 16384, .big);
+    try testing.expectError(error.ImageTooLarge, image.convert(gpa, png, 0, 80, .webp));
+    try testing.expectError(error.InvalidImage, image.convert(gpa, png, 100, 80, .webp));
+}
+
+fn encodeWebpWith(allocator: std.mem.Allocator, img: Image, limits: image.webp.Limits) !void {
+    allocator.free(try image.webp.encodeWith(allocator, img, 70, limits));
+}
+
+test "webp allocation failures propagate without leaking" {
+    for ([_][]const u8{ "rgb8.png", "rgba8.png", "gray8.png" }) |name| {
+        const img = try decodeFixture(name);
+        defer img.deinit(gpa);
+        for (std.enums.values(WebpVariant)) |variant| try testing.checkAllAllocationFailures(gpa, encodeWebpWith, .{ img, variant.limits() });
+    }
+}
+
+// Not a test: writes files for tests/images/generate.py verify-webp to decode
+// (see webp_golden), into the directory named by WEBP_OUT. With WEBP_IN set
+// to a PNG or JPEG of any size it also encodes that at qualities 60, 75 and
+// 90, reporting sizes and encoding times.
+test "webp helper" {
+    const dir_name = testing.environ.getAlloc(gpa, "WEBP_OUT") catch return;
+    defer gpa.free(dir_name);
+    const dir = try std.Io.Dir.cwd().openDir(testing.io, dir_name, .{});
+    var name: [128]u8 = undefined;
+    for (webp_golden) |case| {
+        const src = try decodeFixture(case[0]);
+        defer src.deinit(gpa);
+        const bytes = try image.webp.encodeWith(gpa, src, case[1], case[2].limits());
+        defer gpa.free(bytes);
+        std.debug.print("    .{{ \"{s}\", {d}, .{s}, {d}, 0x{x:0>8} }},\n", .{ case[0], case[1], @tagName(case[2]), bytes.len, std.hash.Crc32.hash(bytes) });
+        try dir.writeFile(testing.io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.q{d}.{s}.webp", .{ case[0], case[1], @tagName(case[2]) }), .data = bytes });
+    }
+    const in_name = testing.environ.getAlloc(gpa, "WEBP_IN") catch return;
+    defer gpa.free(in_name);
+    const input = try std.Io.Dir.cwd().readFileAlloc(testing.io, in_name, gpa, .limited(1 << 30));
+    defer gpa.free(input);
+    const img = try image.decode(gpa, input);
+    defer img.deinit(gpa);
+    const png = try image.encodePng(gpa, img); // exactly the pixels that get encoded
+    defer gpa.free(png);
+    try dir.writeFile(testing.io, .{ .sub_path = "input.png", .data = png });
+    for ([_]u8{ 60, 75, 90 }) |quality| {
+        const start = std.Io.Timestamp.now(testing.io, .awake);
+        const bytes = try image.encodeWebp(gpa, img, quality);
+        defer gpa.free(bytes);
+        const ms = @as(f64, @floatFromInt(start.untilNow(testing.io, .awake).toMicroseconds())) / 1000.0;
+        const jpg = try image.encodeJpeg(gpa, img, quality);
+        defer gpa.free(jpg);
+        std.debug.print("quality {d}: {d} bytes in {d:.1} ms (jpeg at the same setting: {d} bytes)\n", .{ quality, bytes.len, ms, jpg.len });
+        try dir.writeFile(testing.io, .{ .sub_path = try std.fmt.bufPrint(&name, "input.png.q{d}.plain.webp", .{quality}), .data = bytes });
     }
 }

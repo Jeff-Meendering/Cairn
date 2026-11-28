@@ -6,9 +6,15 @@ fixed seed. Running it prints the table of expected values that
 src/image_test.zig carries: PNG pixels are checked exactly (CRC-32 of what the
 PNG specification says the samples decode to, cross-checked against Pillow),
 JPEG pixels against `*.ref.png`, which hold Pillow's own decode.
+
+    generate.py verify-webp DIR
+
+instead checks the WebP encoder, for which the tests can only pin bytes: it
+decodes the files that the "webp helper" test of src/image_test.zig wrote to
+DIR and compares them with their sources (see `verify_webp` below).
 """
-import io, os, random, struct, subprocess, sys, zlib
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
+import io, math, os, random, struct, subprocess, sys, zlib
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageStat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -289,5 +295,55 @@ def main():
     print("total bytes:", total, file=sys.stderr)
 
 
+def verify_webp(directory):
+    """Decodes every `<source>.q<quality>.<variant>.webp` in `directory` with
+    Pillow (that is, libwebp) and ImageMagick and compares it with <source>:
+    a fixture of this directory, or the PNG the helper wrote beside it. The
+    size must match, a translucent source must keep its alpha channel exactly
+    (and an opaque one must gain none), and the colour must be close: a
+    bitstream or reconstruction bug shows up as a PSNR far below the table's
+    other rows, long before it reaches the 20 dB floor checked here."""
+    failed = 0
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".webp"):
+            continue
+        source = name[:name.rindex(".q")]
+        beside = os.path.join(directory, source)
+        want = Image.open(beside if os.path.exists(beside) else os.path.join(HERE, source)).convert("RGBA")
+        path = os.path.join(directory, name)
+        problems = []
+        try:
+            got = Image.open(path)
+            got.load()
+        except Exception as error:
+            print("%-46s FAILED: Pillow cannot decode it: %s" % (name, error))
+            failed += 1
+            continue
+        magick = subprocess.run(["magick", "identify", "-format", "%wx%h", path], capture_output=True, text=True).stdout
+        if got.size != want.size or magick != "%dx%d" % want.size:
+            problems.append("size is %dx%d (ImageMagick: %s)" % (got.width, got.height, magick or "unreadable"))
+        translucent = want.getchannel("A").getextrema()[0] < 255
+        if (got.mode == "RGBA") != translucent:
+            problems.append("decodes as " + got.mode)
+        elif translucent and got.getchannel("A").tobytes() != want.getchannel("A").tobytes():
+            problems.append("alpha differs")
+        psnr = 0.0
+        if got.size == want.size:
+            squares = ImageStat.Stat(ImageChops.difference(got.convert("RGB"), want.convert("RGB"))).sum2
+            mse = sum(squares) / (3 * want.width * want.height)
+            psnr = 99.0 if mse == 0 else 10 * math.log10(255 * 255 / mse)
+            if psnr < 20:
+                problems.append("far from the source")
+        failed += bool(problems)
+        print("%-46s %5dx%-5d %8d bytes %6.2f dB  %-11s %s" % (
+            name, want.width, want.height, os.path.getsize(path), psnr,
+            "alpha exact" if translucent and not problems else "",
+            "FAILED: " + "; ".join(problems) if problems else "ok"))
+    print("%d file(s) failed" % failed if failed else "all files decode correctly")
+    sys.exit(1 if failed else 0)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "verify-webp":
+        verify_webp(sys.argv[2])
     main()

@@ -7,7 +7,7 @@
 - **Rebuilds are always correct.** Every page is re-rendered and a file is written only when its bytes change, so an edit reaches every list, tag page and feed that shows it. Files nothing produces any more are removed.
 - **Much faster and lighter.** 5,000 posts build in about 0.1 s (was 0.7 s) using 145 MB (was 505 MB). See the README for a comparison with Hugo.
 - **CommonMark-compliant Markdown** (all 652 spec examples), plus GFM tables, task lists, strikethrough, autolinks and footnotes.
-- **Images:** intrinsic sizes on Markdown images, `image_max_width`, `resize()` and `image()` in templates.
+- **Images:** intrinsic sizes on Markdown images, `image_max_width`, WebP output with `image_format = "webp"`, `resize()` and `image()` in templates.
 - **Multilingual sites:** `post.fr.md` or one `content_dir` per language, translations, `t("key")`, per-language layout variants.
 - **Sub-path deployments:** `base_url = "https://user.github.io/project/"` prefixes every URL.
 - **Templates:** macros, `a if cond else b`, `is` tests, about 15 more filters.

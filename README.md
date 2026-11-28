@@ -16,7 +16,7 @@
 - **Clean template engine:** Jinja/Tera-style syntax (`{{ expr }}`, `{% tag %}`), template inheritance (`extends`/`block`/`super()`), partials (`include`), macros, auto-HTML-escaping with `| safe`, inline conditionals (`a if cond else b`), tests (`x is defined`), 40+ filters, and line/column diagnostics that name the right template.
 - **Spec-compliant Markdown:** Passes all 652 examples of the CommonMark 0.31.2 specification (checked on every test run), plus GFM tables, task lists, strikethrough, autolinks and footnotes. Headings get deterministic anchor IDs (or an explicit `## Title {#id}`) and a structured TOC (`page.toc`); `<!--more-->` marks the summary.
 - **Shortcodes that cannot break the page:** Hugo-style `{{< figure ... >}}` and `{{% callout %}}...{{% /callout %}}`. Their output is never re-parsed as Markdown.
-- **Images handled for you:** Every Markdown image gets its real `width` and `height` (no layout shift) plus lazy loading. Set `image_max_width = 1600` and oversized PNG/JPEG files are published as resized copies, in pure Zig with no external tools; `resize(path, width)` does the same from templates.
+- **Images handled for you:** Every Markdown image gets its real `width` and `height` (no layout shift) plus lazy loading. Set `image_max_width = 1600` and oversized PNG/JPEG files are published as resized copies; add `image_format = "webp"` and photos are served as WebP. All in pure Zig with no external tools; `resize(path, width)` does the same from templates.
 - **Multilingual:** Name a file `post.fr.md` and it becomes the French version, with its own URL tree, language switcher, `hreflang` links and translated interface strings.
 - **Links that just work:** Link to `other-post.md` or `../img/chart.png` relative to the source file and Cairn rewrites it to the published URL. A link to a page that does not exist is reported at build time.
 - **Deploy anywhere, including sub-paths:** Set `base_url = "https://user.github.io/project/"` and every generated URL, asset, feed, and Markdown link is prefixed correctly.
@@ -151,7 +151,7 @@ Because skipping is decided by comparing output, not by guessing dependencies, a
 | Collections | `length` `first` `last` `reverse` `slice(a, b)` `limit(n)` `sort_by(field)` `where(field, op, value)` `group_by(field)` `unique` `join(sep)` `keys` `values` `contains` |
 | Values | `default(x)` `date(fmt)` `jsonify` `int` `float` `string` `abs` `round` `pluralize(one, many)` |
 | URLs | `rel_url` `lang_url` `abs_url` `fingerprint(path)` |
-| Functions | `range(n)` `t("key")` `image(path)` `resize(path, width)` `super()` and your own macros |
+| Functions | `range(n)` `t("key")` `image(path)` `resize(path, width[, "webp"])` `super()` and your own macros |
 | Tests | `is defined` `is none` `is empty` `is string` `is number` `is list` `is map` `is odd` `is even` (all accept `is not`) |
 
 ### Macros
@@ -228,14 +228,15 @@ Markdown images need no extra syntax:
 
 - The size is read from the file (PNG, JPEG, GIF, WebP) and written as a width plus an aspect ratio, so the browser reserves the right space before the image loads and nothing jumps. It needs no CSS on your side: the image still scales down correctly under a plain `max-width: 100%`. Turn it off with `image_dimensions = false`.
 - With `image_max_width = 1600` in `cairn.toml`, any PNG or JPEG wider than that is published as a resized copy next to the original (`sunset.1600w.jpg`); smaller images are left alone. `image_quality` (default `82`) sets the JPEG quality.
-- In templates, `resize(path, width)` returns `{ url, width, height }` for a resized copy and `image(path)` the same for the original. `path` is a file under `static/` (`"img/hero.jpg"`) or the `url` of a page resource.
+- With `image_format = "webp"`, JPEG photos are published as WebP (`sunset.1600w.webp`), typically 25-45% smaller at the same quality. PNG files stay PNG, because they are lossless.
+- In templates, `resize(path, width)` returns `{ url, width, height }` for a resized copy and `image(path)` the same for the original. `path` is a file under `static/` (`"img/hero.jpg"`) or the `url` of a page resource. A third argument, `resize(path, width, "webp")`, converts any PNG or JPEG to WebP.
 
 ```jinja
 {% set hero = resize("img/hero.jpg", 1200) %}
 <img src="{{ hero.url }}" width="{{ hero.width }}" style="aspect-ratio:{{ hero.width }}/{{ hero.height }}" alt="">
 ```
 
-Resizing runs in parallel, keeps colour profiles and EXIF orientation, and is skipped on later builds unless the source image changes. A 12-megapixel JPEG takes about 0.1 s the first time. WebP and AVIF output are not generated: encoders for them would multiply the size of the binary.
+Resizing runs in parallel, keeps colour profiles and EXIF orientation, and is skipped on later builds unless the source image changes. A 12-megapixel JPEG takes about 0.1 s the first time. WebP output does not carry an embedded colour profile, so keep wide-gamut photos as JPEG. AVIF is not generated: an AV1 encoder would be several times the size of Cairn itself.
 
 ## Search
 ## Search

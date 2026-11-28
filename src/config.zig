@@ -55,6 +55,8 @@ pub const Config = struct {
     image_max_width: usize = 0,
     /// JPEG quality (1-100) for resized images.
     image_quality: usize = 82,
+    /// "webp" publishes JPEG photos referenced from Markdown as WebP.
+    image_webp: bool = false,
     /// Add intrinsic `width`/`height` to Markdown images so pages do not shift while loading.
     image_dimensions: bool = true,
     /// Maps plural taxonomy name (e.g. "tags") -> singular name (e.g. "tag")
@@ -232,15 +234,13 @@ fn basePathOf(base_url: []const u8) []const u8 {
 }
 
 const known_keys = [_][]const u8{
-    "image_max_width", "image_quality", "image_dimensions",
-    "title",           "site_title",    "base_url",
-    "baseURL",         "language",      "languageCode",
-    "description",     "author",        "theme",
-    "output_dir",      "publishDir",    "paginate",
-    "summary_length",  "raw_html",      "enable_rss",
-    "enable_sitemap",  "enable_robots", "enable_search",
-    "taxonomies",      "params",        "menus",
-    "menu",            "languages",     "default_language",
+    "image_max_width", "image_quality", "image_dimensions", "image_format",
+    "title",           "site_title",    "base_url",         "baseURL",
+    "language",        "languageCode",  "description",      "author",
+    "theme",           "output_dir",    "publishDir",       "paginate",
+    "summary_length",  "raw_html",      "enable_rss",       "enable_sitemap",
+    "enable_robots",   "enable_search", "taxonomies",       "params",
+    "menus",           "menu",          "languages",        "default_language",
     "search_max_kb",
 };
 
@@ -319,6 +319,13 @@ fn parseInto(allocator: std.mem.Allocator, contents: []const u8, cfg: *Config, d
     if (try typed(root, "enable_search", .boolean, diagnostics)) |v| cfg.enable_search = v.bool_val;
     if (try typed(root, "image_max_width", .int, diagnostics)) |v| {
         if (v.int_val >= 0) cfg.image_max_width = @intCast(v.int_val);
+    }
+    if (try typed(root, "image_format", .string, diagnostics)) |v| {
+        if (std.ascii.eqlIgnoreCase(v.string, "webp")) {
+            cfg.image_webp = true;
+        } else if (!std.ascii.eqlIgnoreCase(v.string, "original")) {
+            if (diagnostics) |diag| try diag.warnFmt("config-type", "cairn.toml", null, "image_format must be \"original\" or \"webp\"; ignoring '{s}'", .{v.string});
+        }
     }
     if (try typed(root, "image_quality", .int, diagnostics)) |v| {
         if (v.int_val >= 1 and v.int_val <= 100) cfg.image_quality = @intCast(v.int_val);

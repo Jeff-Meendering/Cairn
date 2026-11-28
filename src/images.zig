@@ -11,7 +11,7 @@ const incremental = @import("incremental.zig");
 const pool_mod = @import("pool.zig");
 
 /// Bump when resizing or encoding changes, so cached variants are regenerated.
-const pipeline_version = 1;
+const pipeline_version = 2;
 
 pub const Variant = struct {
     url: []const u8,
@@ -25,8 +25,10 @@ pub const Job = struct {
     root: []const u8,
     rel: []const u8,
     dest_path: []const u8,
+    /// 0 keeps the source width.
     width: u32,
     quality: u8,
+    format: image.OutputFormat,
     hash: u64,
     status: Status = .pending,
     failure: ?anyerror = null,
@@ -134,6 +136,11 @@ pub const Pipeline = struct {
     /// it is already narrow enough or cannot be resized (GIF, WebP, SVG), and
     /// null when `path` is not an image of this site. Thread-safe.
     pub fn resized(self: *Pipeline, path: []const u8, max_width: u32) !?Variant {
+        return self.variant(path, max_width, .same);
+    }
+
+    /// Like `resized`, optionally re-encoding as WebP (`max_width` 0 keeps the size).
+    pub fn variant(self: *Pipeline, path: []const u8, max_width: u32, format: image.OutputFormat) !?Variant {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const found = self.findSource(path) orelse {
@@ -143,32 +150,41 @@ pub const Pipeline = struct {
         };
         const meta = self.probe(found.source) orelse return .{ .url = found.url, .width = 0, .height = 0 };
         const original = Variant{ .url = found.url, .width = meta.width, .height = meta.height };
-        if (max_width == 0 or meta.width <= max_width) return original;
         if (meta.format != .png and meta.format != .jpeg) return original;
+        const shrink = max_width != 0 and meta.width > max_width;
+        if (!shrink and format == .same) return original;
         image.checkDims(meta.width, meta.height) catch return original;
+        const width = if (shrink) max_width else meta.width;
+        if (format == .webp and (width > image.webp.max_side or meta.height > image.webp.max_side)) return original;
 
         const a = self.arena.allocator();
         const source = found.source;
         const ext = std.fs.path.extension(source.dest_path);
-        const dest = try std.fmt.allocPrint(a, "{s}.{d}w{s}", .{ source.dest_path[0 .. source.dest_path.len - ext.len], max_width, ext });
+        const stem = source.dest_path[0 .. source.dest_path.len - ext.len];
+        const out_ext = if (format == .webp) ".webp" else ext;
+        const dest = if (shrink)
+            try std.fmt.allocPrint(a, "{s}.{d}w{s}", .{ stem, width, out_ext })
+        else
+            try std.fmt.allocPrint(a, "{s}{s}", .{ stem, out_ext });
         const gop = try self.jobs.getOrPut(a, dest);
         if (!gop.found_existing) {
             var hasher = std.hash.Wyhash.init(pipeline_version);
             hasher.update(std.mem.asBytes(&source.hash));
-            hasher.update(std.mem.asBytes(&max_width));
-            hasher.update(&.{self.quality});
+            hasher.update(std.mem.asBytes(&width));
+            hasher.update(&.{ self.quality, @intFromEnum(format) });
             gop.value_ptr.* = .{
                 .root = source.root,
                 .rel = source.rel,
                 .dest_path = dest,
-                .width = max_width,
+                .width = if (shrink) width else 0,
                 .quality = self.quality,
+                .format = format,
                 .hash = hasher.final(),
             };
         }
-        // Same rounding as `image.resizeToWidth`.
-        const height: u32 = @intCast(@max(1, (@as(u64, meta.height) * max_width + meta.width / 2) / meta.width));
-        return .{ .url = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.base_path, dest }), .width = max_width, .height = height };
+        // Same rounding as `image.convert`.
+        const height: u32 = if (shrink) @intCast(@max(1, (@as(u64, meta.height) * width + meta.width / 2) / meta.width)) else meta.height;
+        return .{ .url = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.base_path, dest }), .width = width, .height = height };
     }
 
     /// Produce every registered variant. Decoding a large photo needs tens of
@@ -208,13 +224,13 @@ const RunCtx = struct {
         defer dir.close(self.io);
         const bytes = try fsutil.readFileAlloc(dir, self.io, job.rel, a, 256 * 1024 * 1024);
 
-        const resized = image.resizeToWidth(a, bytes, job.width, job.quality) catch |err| switch (err) {
+        const converted = image.convert(a, bytes, job.width, job.quality, job.format) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // A valid image this decoder does not handle (CMYK, ...), or a damaged
             // file: publish the original under the variant's name so links keep working.
             error.InvalidImage, error.Unsupported, error.ImageTooLarge => null,
         };
-        if (resized) |out| {
+        if (converted) |out| {
             try fsutil.writeFileCreatingParents(self.out_dir, self.io, job.dest_path, out.bytes);
             job.status = .written;
         } else {
@@ -262,15 +278,30 @@ test "pipeline registers variants and reports dimensions" {
     try std.testing.expect((try pipeline.resized("missing.png", 16)) == null);
     try std.testing.expectEqual(@as(usize, 1), pipeline.unknown.count());
 
+    // WebP: converted even when no resize is needed.
+    const webp_same = (try pipeline.variant("img/wide.png", 0, .webp)).?;
+    try std.testing.expectEqualStrings("/base/img/wide.webp", webp_same.url);
+    try std.testing.expectEqual(@as(u32, 64), webp_same.width);
+    const webp_small = (try pipeline.variant("img/wide.png", 20, .webp)).?;
+    try std.testing.expectEqualStrings("/base/img/wide.20w.webp", webp_small.url);
+    try std.testing.expectEqual(@as(u32, 10), webp_small.height);
+    try std.testing.expectEqual(@as(usize, 3), pipeline.jobs.count());
+
     // Running the job writes a real, smaller image.
     var workers = try pool_mod.Pool.init(gpa, 2);
     defer workers.deinit();
     const manifest = incremental.Manifest{};
     pipeline.run(&workers, tmp.dir, &manifest, false);
-    try std.testing.expectEqual(Status.written, pipeline.jobs.values()[0].status);
+    for (pipeline.jobs.values()) |job| try std.testing.expectEqual(Status.written, job.status);
     const written = try fsutil.readFileAlloc(tmp.dir, io, "img/wide.16w.png", gpa, 1 << 20);
     defer gpa.free(written);
     const meta = image.probe(written).?;
     try std.testing.expectEqual(@as(u32, 16), meta.width);
     try std.testing.expectEqual(@as(u32, 8), meta.height);
+
+    const webp_bytes = try fsutil.readFileAlloc(tmp.dir, io, "img/wide.20w.webp", gpa, 1 << 20);
+    defer gpa.free(webp_bytes);
+    const webp_meta = image.probe(webp_bytes).?;
+    try std.testing.expectEqual(image.Format.webp, webp_meta.format);
+    try std.testing.expectEqual(@as(u32, 20), webp_meta.width);
 }
