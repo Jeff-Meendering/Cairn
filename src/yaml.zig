@@ -19,7 +19,7 @@ const Line = struct {
 };
 
 pub fn parse(allocator: std.mem.Allocator, source: []const u8, err_info: ?*ErrorInfo) YamlError!Value {
-    const clean = if (std.mem.startsWith(u8, source, "\xEF\xBB\xBF")) source[3..] else source;
+    const clean = value_mod.stripBom(source);
     var lines: std.ArrayList(Line) = .empty;
     defer lines.deinit(allocator);
 
@@ -47,10 +47,13 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, err_info: ?*Error
     return p.parseDocument();
 }
 
+const max_depth = 128;
+
 const Parser = struct {
     allocator: std.mem.Allocator,
     lines: []const Line,
     idx: usize = 0,
+    depth: usize = 0,
     err_info: ?*ErrorInfo = null,
 
     fn fail(self: *Parser, comptime err: YamlError, line_num: usize, col: usize, msg: []const u8) YamlError {
@@ -80,22 +83,28 @@ const Parser = struct {
         self.skipBlankAndComments();
         if (self.idx >= self.lines.len) return Value.emptyMap();
         const first = self.lines[self.idx];
-        return self.parseBlock(first.indent);
+        const doc = try self.parseBlock(first.indent);
+
+        self.skipBlankAndComments();
+        if (self.idx < self.lines.len) {
+            const stray = self.lines[self.idx];
+            return self.fail(error.InvalidSyntax, stray.line_num, stray.indent + 1, "Unexpected indentation or content in YAML");
+        }
+        return doc;
     }
 
     fn parseBlock(self: *Parser, min_indent: usize) YamlError!Value {
+        if (self.depth >= max_depth) return self.fail(error.InvalidSyntax, 1, 1, "YAML nesting too deep");
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipBlankAndComments();
         if (self.idx >= self.lines.len) return .null_val;
         const line = self.lines[self.idx];
         if (line.indent < min_indent) return .null_val;
 
-        if (isSeqLine(line.text)) {
-            return self.parseSequence(line.indent);
-        }
-        if (findMappingColon(line.text) != null) {
-            return self.parseMapping(line.indent);
-        }
-        // Single flow/scalar value
+        if (isSeqLine(line.text)) return self.parseSequence(line.indent);
+        if (findMappingColon(line.text) != null) return self.parseMapping(line.indent);
         self.idx += 1;
         return self.parseInlineValue(stripInlineComment(line.text), line.line_num);
     }
@@ -108,7 +117,9 @@ const Parser = struct {
             const line = self.lines[self.idx];
             if (line.indent != seq_indent or !isSeqLine(line.text)) break;
 
-            const after_dash = if (line.text.len > 1) std.mem.trimStart(u8, line.text[1..], " \t") else "";
+            const raw_after_dash = if (line.text.len > 1) line.text[1..] else "";
+            const after_dash = std.mem.trimStart(u8, raw_after_dash, " \t");
+            const dash_ws = raw_after_dash.len - after_dash.len;
             const stripped = stripInlineComment(after_dash);
             const item_line = line.line_num;
             self.idx += 1;
@@ -130,16 +141,15 @@ const Parser = struct {
                 continue;
             }
 
-            // Inline mapping inside sequence item: `- key: val` followed by indented keys
             if (findMappingColon(after_dash)) |colon| {
                 var item_map = Value.emptyMap();
                 const raw_k = std.mem.trim(u8, after_dash[0..colon], " \t");
                 const key = try self.unquoteKey(raw_k, item_line);
                 const raw_v = std.mem.trim(u8, after_dash[colon + 1 ..], " \t");
-                const val = try self.parseMappingEntryValue(raw_v, seq_indent + 2, item_line);
+                const entry_indent = seq_indent + 1 + dash_ws;
+                const val = try self.parseMappingEntryValue(raw_v, entry_indent, item_line);
                 try item_map.map.put(self.allocator, key, val);
 
-                // Parse any sibling keys at indent > seq_indent
                 self.skipBlankAndComments();
                 if (self.idx < self.lines.len and self.lines[self.idx].indent > seq_indent and findMappingColon(self.lines[self.idx].text) != null) {
                     const map_indent = self.lines[self.idx].indent;
@@ -187,7 +197,7 @@ const Parser = struct {
             self.skipBlankAndComments();
             if (self.idx < self.lines.len) {
                 const next = self.lines[self.idx];
-                // Allow sequences at same indent as parent key (common YAML style: `tags:\n- a\n- b`)
+                // Allow sequences at same indent as parent key (`tags:\n- a`).
                 if (next.indent > parent_indent or (next.indent == parent_indent and isSeqLine(next.text))) {
                     return self.parseBlock(next.indent);
                 }
@@ -198,17 +208,16 @@ const Parser = struct {
             const text = try self.parseBlockScalar(parent_indent, spec);
             return .{ .string = text };
         }
-        // Multiline flow collection: `[ ...` or `{ ...` spanning multiple lines
         if ((val_str[0] == '[' or val_str[0] == '{') and flowBracketDelta(val_str) > 0) {
             const combined = try self.collectMultilineFlow(val_str);
             return self.parseInlineValue(combined, line_num);
         }
-        // Multiline plain scalar continuation lines (indented deeper than parent key)
         if (val_str[0] != '"' and val_str[0] != '\'' and val_str[0] != '[' and val_str[0] != '{') {
-            if (self.idx < self.lines.len and self.isPlainContinuation(self.lines[self.idx], parent_indent)) {
+            if (self.idx < self.lines.len and isPlainContinuation(self.lines[self.idx], parent_indent)) {
                 var buf: std.ArrayList(u8) = .empty;
+                errdefer buf.deinit(self.allocator);
                 try buf.appendSlice(self.allocator, val_str);
-                while (self.idx < self.lines.len and self.isPlainContinuation(self.lines[self.idx], parent_indent)) {
+                while (self.idx < self.lines.len and isPlainContinuation(self.lines[self.idx], parent_indent)) {
                     const cont = stripInlineComment(self.lines[self.idx].text);
                     if (cont.len > 0) {
                         try buf.append(self.allocator, ' ');
@@ -222,8 +231,7 @@ const Parser = struct {
         return self.parseInlineValue(val_str, line_num);
     }
 
-    fn isPlainContinuation(self: *const Parser, line: Line, parent_indent: usize) bool {
-        _ = self;
+    fn isPlainContinuation(line: Line, parent_indent: usize) bool {
         const trimmed = std.mem.trim(u8, line.text, " \t");
         if (trimmed.len == 0 or trimmed[0] == '#') return false;
         if (line.indent <= parent_indent) return false;
@@ -254,11 +262,19 @@ const Parser = struct {
     };
 
     fn isBlockScalarIndicator(s: []const u8) ?BlockScalarSpec {
-        if (s.len == 0) return null;
-        if (s[0] != '|' and s[0] != '>') return null;
+        if (s.len == 0 or (s[0] != '|' and s[0] != '>')) return null;
         var spec = BlockScalarSpec{ .folded = s[0] == '>', .chomp = .clip };
+        var saw_chomp = false;
+        var saw_indent = false;
         for (s[1..]) |ch| {
-            if (ch == '-') spec.chomp = .strip else if (ch == '+') spec.chomp = .keep else if (std.ascii.isDigit(ch)) {} else return null;
+            if (ch == '-' or ch == '+') {
+                if (saw_chomp) return null;
+                saw_chomp = true;
+                spec.chomp = if (ch == '-') .strip else .keep;
+            } else if (ch >= '1' and ch <= '9') {
+                if (saw_indent) return null;
+                saw_indent = true;
+            } else return null;
         }
         return spec;
     }
@@ -276,14 +292,16 @@ const Parser = struct {
                 continue;
             }
             if (line.indent <= parent_indent) break;
-            if (block_indent == null) block_indent = line.indent;
+            if (block_indent) |bi| {
+                if (line.indent < bi) break;
+            } else {
+                block_indent = line.indent;
+            }
             const bi = block_indent.?;
-            const content = if (line.raw.len >= bi) line.raw[bi..] else "";
-            try raw_lines.append(self.allocator, content);
+            try raw_lines.append(self.allocator, line.raw[bi..]);
             self.idx += 1;
         }
 
-        // Count trailing empty lines
         var non_empty_end = raw_lines.items.len;
         while (non_empty_end > 0 and raw_lines.items[non_empty_end - 1].len == 0) {
             non_empty_end -= 1;
@@ -298,15 +316,16 @@ const Parser = struct {
                 try out.appendSlice(self.allocator, l);
             }
         } else {
-            for (core, 0..) |l, i| {
-                if (i > 0) {
-                    if (l.len == 0 or core[i - 1].len == 0) {
-                        try out.append(self.allocator, '\n');
-                    } else {
-                        try out.append(self.allocator, ' ');
-                    }
+            var i: usize = 0;
+            while (i < core.len) : (i += 1) {
+                if (core[i].len == 0) {
+                    try out.append(self.allocator, '\n');
+                    continue;
                 }
-                try out.appendSlice(self.allocator, l);
+                if (i > 0 and core[i - 1].len > 0) {
+                    try out.append(self.allocator, ' ');
+                }
+                try out.appendSlice(self.allocator, core[i]);
             }
         }
 
@@ -326,18 +345,22 @@ const Parser = struct {
             return self.parseDoubleQuoted(raw, line_num);
         }
         if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
-            return self.parseSingleQuoted(raw);
+            return self.parseSingleQuoted(raw, line_num);
         }
         return self.allocator.dupe(u8, raw);
     }
 
     fn parseInlineValue(self: *Parser, raw: []const u8, line_num: usize) YamlError!Value {
+        if (self.depth >= max_depth) return self.fail(error.InvalidSyntax, line_num, 1, "YAML nesting too deep");
+        self.depth += 1;
+        defer self.depth -= 1;
+
         const s = std.mem.trim(u8, raw, " \t");
         if (s.len == 0) return .null_val;
         if (s[0] == '[') return self.parseFlowSeq(s, line_num);
         if (s[0] == '{') return self.parseFlowMap(s, line_num);
         if (s[0] == '"') return .{ .string = try self.parseDoubleQuoted(s, line_num) };
-        if (s[0] == '\'') return .{ .string = try self.parseSingleQuoted(s) };
+        if (s[0] == '\'') return .{ .string = try self.parseSingleQuoted(s, line_num) };
 
         if (std.mem.eql(u8, s, "null") or std.mem.eql(u8, s, "Null") or std.mem.eql(u8, s, "NULL") or std.mem.eql(u8, s, "~")) {
             return .null_val;
@@ -400,7 +423,11 @@ const Parser = struct {
         var i: usize = 1;
         const end = s.len - 1;
         while (i < end) : (i += 1) {
-            if (s[i] == '\\' and i + 1 < end) {
+            if (s[i] == '"') {
+                return self.fail(error.InvalidSyntax, line_num, i + 1, "Unexpected quote in double-quoted string");
+            }
+            if (s[i] == '\\') {
+                if (i + 1 >= end) return self.fail(error.UnterminatedString, line_num, i + 1, "Unterminated double-quoted string");
                 i += 1;
                 switch (s[i]) {
                     'n' => try out.append(self.allocator, '\n'),
@@ -412,7 +439,9 @@ const Parser = struct {
                     '0' => try out.append(self.allocator, 0),
                     'u' => {
                         if (i + 4 >= end) return self.fail(error.InvalidEscape, line_num, i + 1, "Truncated \\u escape");
-                        const cp = std.fmt.parseInt(u21, s[i + 1 .. i + 5], 16) catch return self.fail(error.InvalidEscape, line_num, i + 1, "Invalid \\u escape");
+                        const hex = s[i + 1 .. i + 5];
+                        for (hex) |c| if (!std.ascii.isHex(c)) return self.fail(error.InvalidEscape, line_num, i + 1, "Invalid \\u escape");
+                        const cp = std.fmt.parseInt(u21, hex, 16) catch return self.fail(error.InvalidEscape, line_num, i + 1, "Invalid \\u escape");
                         var buf: [4]u8 = undefined;
                         const len = std.unicode.utf8Encode(cp, &buf) catch return self.fail(error.InvalidEscape, line_num, i + 1, "Invalid unicode");
                         try out.appendSlice(self.allocator, buf[0..len]);
@@ -427,16 +456,20 @@ const Parser = struct {
         return out.toOwnedSlice(self.allocator);
     }
 
-    fn parseSingleQuoted(self: *Parser, s: []const u8) YamlError![]const u8 {
-        if (s.len < 2 or s[s.len - 1] != '\'') return error.UnterminatedString;
+    fn parseSingleQuoted(self: *Parser, s: []const u8, line_num: usize) YamlError![]const u8 {
+        if (s.len < 2 or s[s.len - 1] != '\'') return self.fail(error.UnterminatedString, line_num, 1, "Unterminated single-quoted string");
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
         var i: usize = 1;
         const end = s.len - 1;
         while (i < end) : (i += 1) {
-            if (s[i] == '\'' and i + 1 < end and s[i + 1] == '\'') {
-                try out.append(self.allocator, '\'');
-                i += 1;
+            if (s[i] == '\'') {
+                if (i + 1 < end and s[i + 1] == '\'') {
+                    try out.append(self.allocator, '\'');
+                    i += 1;
+                } else {
+                    return self.fail(error.InvalidSyntax, line_num, i + 1, "Unexpected quote in single-quoted string");
+                }
             } else {
                 try out.append(self.allocator, s[i]);
             }
@@ -449,64 +482,62 @@ fn isSeqLine(text: []const u8) bool {
     return std.mem.eql(u8, text, "-") or (text.len >= 2 and text[0] == '-' and (text[1] == ' ' or text[1] == '\t'));
 }
 
+fn canStartQuote(s: []const u8, i: usize) bool {
+    if (i == 0) return true;
+    return switch (s[i - 1]) {
+        ' ', '\t', '[', '{', ',', ':' => true,
+        else => false,
+    };
+}
+
+const QuoteTracker = struct {
+    quote: ?u8 = null,
+    escaped: bool = false,
+
+    /// Advances quote state; returns true if `ch` is inside or opening a quoted string.
+    fn step(self: *QuoteTracker, s: []const u8, i: usize) bool {
+        const ch = s[i];
+        if (self.escaped) {
+            self.escaped = false;
+            return true;
+        }
+        if (self.quote) |q| {
+            if (q == '"' and ch == '\\') {
+                self.escaped = true;
+            } else if (ch == q) {
+                self.quote = null;
+            }
+            return true;
+        }
+        if ((ch == '"' or ch == '\'') and canStartQuote(s, i)) {
+            self.quote = ch;
+            return true;
+        }
+        return false;
+    }
+};
+
 fn findMappingColon(text: []const u8) ?usize {
-    var quote: ?u8 = null;
-    var escaped = false;
+    var qt = QuoteTracker{};
     var depth: usize = 0;
     for (text, 0..) |ch, i| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (quote) |q| {
-            if (q == '"' and ch == '\\') {
-                escaped = true;
-            } else if (ch == q) {
-                quote = null;
-            }
-            continue;
-        }
-        if (ch == '"' or ch == '\'') {
-            quote = ch;
-            continue;
-        }
+        if (qt.step(text, i)) continue;
+        if (ch == '#' and (i == 0 or text[i - 1] == ' ' or text[i - 1] == '\t')) return null;
         if (ch == '[' or ch == '{') {
             depth += 1;
-            continue;
-        }
-        if (ch == ']' or ch == '}') {
+        } else if (ch == ']' or ch == '}') {
             if (depth > 0) depth -= 1;
-            continue;
-        }
-        if (depth == 0 and ch == ':') {
-            if (i + 1 == text.len or text[i + 1] == ' ' or text[i + 1] == '\t') {
-                return i;
-            }
+        } else if (depth == 0 and ch == ':') {
+            if (i + 1 == text.len or text[i + 1] == ' ' or text[i + 1] == '\t') return i;
         }
     }
     return null;
 }
 
 fn stripInlineComment(s: []const u8) []const u8 {
-    var quote: ?u8 = null;
-    var escaped = false;
+    var qt = QuoteTracker{};
     for (s, 0..) |ch, i| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (quote) |q| {
-            if (q == '"' and ch == '\\') {
-                escaped = true;
-            } else if (ch == q) {
-                quote = null;
-            }
-            continue;
-        }
-        if (ch == '"' or ch == '\'') {
-            quote = ch;
-            continue;
-        }
+        if (qt.step(s, i)) continue;
         if (ch == '#' and (i == 0 or s[i - 1] == ' ' or s[i - 1] == '\t')) {
             return std.mem.trimEnd(u8, s[0..i], " \t");
         }
@@ -517,27 +548,13 @@ fn stripInlineComment(s: []const u8) []const u8 {
 fn splitTopLevel(allocator: std.mem.Allocator, input: []const u8, delim: u8) ![]const []const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     errdefer parts.deinit(allocator);
-    var quote: ?u8 = null;
-    var escaped = false;
+    var qt = QuoteTracker{};
     var depth: usize = 0;
     var start: usize = 0;
 
     for (input, 0..) |ch, i| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (quote) |q| {
-            if (q == '"' and ch == '\\') {
-                escaped = true;
-            } else if (ch == q) {
-                quote = null;
-            }
-            continue;
-        }
-        if (ch == '"' or ch == '\'') {
-            quote = ch;
-        } else if (ch == '[' or ch == '{') {
+        if (qt.step(input, i)) continue;
+        if (ch == '[' or ch == '{') {
             depth += 1;
         } else if (ch == ']' or ch == '}') {
             if (depth > 0) depth -= 1;
@@ -551,25 +568,11 @@ fn splitTopLevel(allocator: std.mem.Allocator, input: []const u8, delim: u8) ![]
 }
 
 fn flowBracketDelta(s: []const u8) i32 {
-    var quote: ?u8 = null;
-    var escaped = false;
+    var qt = QuoteTracker{};
     var delta: i32 = 0;
-    for (s) |ch| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (quote) |q| {
-            if (q == '"' and ch == '\\') {
-                escaped = true;
-            } else if (ch == q) {
-                quote = null;
-            }
-            continue;
-        }
-        if (ch == '"' or ch == '\'') {
-            quote = ch;
-        } else if (ch == '[' or ch == '{') {
+    for (s, 0..) |ch, i| {
+        if (qt.step(s, i)) continue;
+        if (ch == '[' or ch == '{') {
             delta += 1;
         } else if (ch == ']' or ch == '}') {
             delta -= 1;
@@ -580,8 +583,14 @@ fn flowBracketDelta(s: []const u8) i32 {
 
 fn tryParseInt(s: []const u8) ?i64 {
     if (s.len == 0) return null;
-    if (std.mem.startsWith(u8, s, "0x")) return std.fmt.parseInt(i64, s[2..], 16) catch null;
-    if (std.mem.startsWith(u8, s, "0o")) return std.fmt.parseInt(i64, s[2..], 8) catch null;
+    if (std.mem.startsWith(u8, s, "0x")) {
+        if (s.len == 2 or !std.ascii.isHex(s[2])) return null;
+        return std.fmt.parseInt(i64, s[2..], 16) catch null;
+    }
+    if (std.mem.startsWith(u8, s, "0o")) {
+        if (s.len == 2 or s[2] < '0' or s[2] > '7') return null;
+        return std.fmt.parseInt(i64, s[2..], 8) catch null;
+    }
     var idx: usize = 0;
     if (s[0] == '+' or s[0] == '-') idx = 1;
     if (idx >= s.len) return null;
@@ -592,7 +601,7 @@ fn tryParseInt(s: []const u8) ?i64 {
 fn tryParseFloat(s: []const u8) ?f64 {
     if (s.len == 0) return null;
     if (std.mem.indexOfAny(u8, s, ".eE") == null) return null;
-    // Must start with digit, +, -, or .
+    if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) return null;
     if (!std.ascii.isDigit(s[0]) and s[0] != '+' and s[0] != '-' and s[0] != '.') return null;
     return std.fmt.parseFloat(f64, s) catch null;
 }

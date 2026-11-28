@@ -7,12 +7,13 @@ pub const ErrorInfo = lexer.ErrorInfo;
 
 pub const ParseError = error{
     UnexpectedToken,
-    UnexpectedEof,
     InvalidNumber,
     UnclosedBlock,
     DuplicateBlock,
     OutOfMemory,
 } || lexer.LexError;
+
+const max_depth = 128;
 
 pub fn parse(allocator: std.mem.Allocator, name: []const u8, source: []const u8, err_info: ?*ErrorInfo) ParseError!ast.Template {
     const tokens = try lexer.tokenize(allocator, name, source, err_info);
@@ -30,9 +31,11 @@ const Parser = struct {
     name: []const u8,
     tokens: []const Token,
     pos: usize = 0,
+    depth: usize = 0,
     err_info: ?*ErrorInfo = null,
     extends_path: ?[]const u8 = null,
     blocks: std.StringArrayHashMapUnmanaged([]const ast.Node) = .empty,
+    macros: std.ArrayList(ast.Macro) = .empty,
 
     fn fail(self: *Parser, comptime err: ParseError, tok: Token, msg: []const u8) ParseError {
         if (self.err_info) |info| {
@@ -75,6 +78,7 @@ const Parser = struct {
             .extends = self.extends_path,
             .nodes = nodes,
             .blocks = self.blocks,
+            .macros = try self.macros.toOwnedSlice(self.allocator),
         };
     }
 
@@ -88,6 +92,10 @@ const Parser = struct {
     }
 
     fn parseNodes(self: *Parser, stop_tags: []const TokenKind) ParseError![]const ast.Node {
+        if (self.depth >= max_depth) return self.fail(error.UnexpectedToken, self.current(), "Template nesting too deep");
+        self.depth += 1;
+        defer self.depth -= 1;
+
         var list: std.ArrayList(ast.Node) = .empty;
         errdefer list.deinit(self.allocator);
 
@@ -160,6 +168,51 @@ const Parser = struct {
                     } },
                 };
             },
+            .kw_macro => {
+                _ = self.advance();
+                const name_tok = try self.expect(.ident, "Expected macro name after 'macro'");
+                for (self.macros.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, name_tok.lexeme)) {
+                        return self.fail(error.DuplicateBlock, name_tok, "Macro name is defined more than once in this template");
+                    }
+                }
+                _ = try self.expect(.lparen, "Expected '(' after macro name");
+                var params: std.ArrayList(ast.Macro.Param) = .empty;
+                while (self.current().kind != .rparen and self.current().kind != .eof) {
+                    const param_tok = try self.expect(.ident, "Expected parameter name in macro definition");
+                    for (params.items) |existing| {
+                        if (std.mem.eql(u8, existing.name, param_tok.lexeme)) {
+                            return self.fail(error.UnexpectedToken, param_tok, "Duplicate parameter name in macro definition");
+                        }
+                    }
+                    var default: ?*const ast.Expr = null;
+                    if (self.current().kind == .assign) {
+                        _ = self.advance();
+                        default = try self.parseExpr();
+                    }
+                    try params.append(self.allocator, .{ .name = param_tok.lexeme, .default = default });
+                    if (self.current().kind == .comma) {
+                        _ = self.advance();
+                    } else break;
+                }
+                _ = try self.expect(.rparen, "Expected ')' after macro parameters");
+                _ = try self.expect(.tag_end, "Expected '%}' after macro definition");
+                const body = try self.parseNodes(&.{.kw_endmacro});
+                if (self.current().kind != .tag_start) {
+                    return self.fail(error.UnclosedBlock, start_tok, "Unclosed '{% macro %}' (missing '{% endmacro %}')");
+                }
+                _ = self.advance();
+                _ = try self.expect(.kw_endmacro, "Expected 'endmacro'");
+                _ = try self.expect(.tag_end, "Expected '%}' after endmacro");
+                try self.macros.append(self.allocator, .{
+                    .name = name_tok.lexeme,
+                    .params = try params.toOwnedSlice(self.allocator),
+                    .body = body,
+                    .line = start_tok.line,
+                    .col = start_tok.col,
+                });
+                return null;
+            },
             .kw_set => {
                 _ = self.advance();
                 const name_tok = try self.expect(.ident, "Expected identifier after 'set'");
@@ -180,12 +233,21 @@ const Parser = struct {
                 if (self.current().kind != .tag_start) {
                     return self.fail(error.UnclosedBlock, start_tok, "Unclosed '{% block %}' (missing '{% endblock %}')");
                 }
-                _ = self.advance(); // {%
+                _ = self.advance();
                 _ = try self.expect(.kw_endblock, "Expected 'endblock'");
-                if (self.current().kind == .ident) _ = self.advance(); // optional block name
+                if (self.current().kind == .ident) {
+                    const end_name = self.advance();
+                    if (!std.mem.eql(u8, end_name.lexeme, name_tok.lexeme)) {
+                        return self.fail(error.UnexpectedToken, end_name, "Mismatched block name in 'endblock'");
+                    }
+                }
                 _ = try self.expect(.tag_end, "Expected '%}' after endblock");
 
-                try self.blocks.put(self.allocator, name_tok.lexeme, body);
+                const gop = try self.blocks.getOrPut(self.allocator, name_tok.lexeme);
+                if (gop.found_existing) {
+                    return self.fail(error.DuplicateBlock, name_tok, "Block name is defined more than once in this template");
+                }
+                gop.value_ptr.* = body;
                 return .{
                     .line = start_tok.line,
                     .col = start_tok.col,
@@ -294,7 +356,26 @@ const Parser = struct {
     }
 
     fn parseExpr(self: *Parser) ParseError!*const ast.Expr {
-        return self.parseOr();
+        if (self.depth >= max_depth) return self.fail(error.UnexpectedToken, self.current(), "Expression nesting too deep");
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        const value = try self.parseOr();
+        if (self.current().kind == .kw_if) {
+            const if_tok = self.advance();
+            const cond = try self.parseOr();
+            var otherwise: ?*const ast.Expr = null;
+            if (self.current().kind == .kw_else) {
+                _ = self.advance();
+                otherwise = try self.parseExpr();
+            }
+            return self.allocExpr(.{
+                .line = if_tok.line,
+                .col = if_tok.col,
+                .kind = .{ .ternary = .{ .cond = cond, .then = value, .otherwise = otherwise } },
+            });
+        }
+        return value;
     }
 
     fn parseOr(self: *Parser) ParseError!*const ast.Expr {
@@ -342,6 +423,30 @@ const Parser = struct {
         var left = try self.parseAdd();
         while (true) {
             const tok = self.current();
+            // Tests: `x is defined`, `x is not empty`, ...
+            if (tok.kind == .ident and std.mem.eql(u8, tok.lexeme, "is")) {
+                _ = self.advance();
+                var negated = false;
+                if (self.current().kind == .kw_not) {
+                    _ = self.advance();
+                    negated = true;
+                }
+                const name_tok = self.current();
+                if (name_tok.kind != .ident and name_tok.kind != .kw_null) {
+                    return self.fail(error.UnexpectedToken, name_tok, "Expected test name after 'is' (defined, none, empty, string, number, list, map, odd, even)");
+                }
+                _ = self.advance();
+                left = try self.allocExpr(.{
+                    .line = tok.line,
+                    .col = tok.col,
+                    .kind = .{ .test_op = .{
+                        .operand = left,
+                        .name = if (name_tok.kind == .kw_null) "none" else name_tok.lexeme,
+                        .negated = negated,
+                    } },
+                });
+                continue;
+            }
             const op: ast.BinaryOp = switch (tok.kind) {
                 .eq => .eq,
                 .neq => .neq,
@@ -390,7 +495,7 @@ const Parser = struct {
     }
 
     fn parseMul(self: *Parser) ParseError!*const ast.Expr {
-        var left = try self.parseUnary();
+        var left = try self.parseFilter();
         while (true) {
             const tok = self.current();
             const op: ast.BinaryOp = switch (tok.kind) {
@@ -400,7 +505,7 @@ const Parser = struct {
                 else => return left,
             };
             _ = self.advance();
-            const right = try self.parseUnary();
+            const right = try self.parseFilter();
             left = try self.allocExpr(.{
                 .line = tok.line,
                 .col = tok.col,
@@ -409,21 +514,8 @@ const Parser = struct {
         }
     }
 
-    fn parseUnary(self: *Parser) ParseError!*const ast.Expr {
-        if (self.current().kind == .minus) {
-            const tok = self.advance();
-            const operand = try self.parseUnary();
-            return self.allocExpr(.{
-                .line = tok.line,
-                .col = tok.col,
-                .kind = .{ .unary = .{ .op = .neg, .operand = operand } },
-            });
-        }
-        return self.parseFilter();
-    }
-
     fn parseFilter(self: *Parser) ParseError!*const ast.Expr {
-        var expr = try self.parsePostfix();
+        var expr = try self.parseUnary();
         while (self.current().kind == .pipe) {
             const pipe_tok = self.advance();
             const name_tok = try self.expect(.ident, "Expected filter name after '|'");
@@ -440,6 +532,23 @@ const Parser = struct {
         return expr;
     }
 
+    fn parseUnary(self: *Parser) ParseError!*const ast.Expr {
+        if (self.current().kind == .minus) {
+            const tok = self.advance();
+            if (self.current().kind == .int_lit and std.mem.eql(u8, self.current().lexeme, "9223372036854775808")) {
+                _ = self.advance();
+                return self.allocExpr(.{ .line = tok.line, .col = tok.col, .kind = .{ .int_lit = std.math.minInt(i64) } });
+            }
+            const operand = try self.parseUnary();
+            return self.allocExpr(.{
+                .line = tok.line,
+                .col = tok.col,
+                .kind = .{ .unary = .{ .op = .neg, .operand = operand } },
+            });
+        }
+        return self.parsePostfix();
+    }
+
     fn parsePostfix(self: *Parser) ParseError!*const ast.Expr {
         var expr = try self.parsePrimary();
         while (true) {
@@ -447,7 +556,7 @@ const Parser = struct {
             if (tok.kind == .dot) {
                 _ = self.advance();
                 const field_tok = self.current();
-                if (field_tok.kind != .ident and !isKeywordAsField(field_tok.kind)) {
+                if (field_tok.kind != .ident and !field_tok.kind.isKeyword()) {
                     return self.fail(error.UnexpectedToken, field_tok, "Expected field name after '.'");
                 }
                 _ = self.advance();
@@ -540,13 +649,18 @@ const Parser = struct {
     fn parseArgs(self: *Parser) ParseError![]const ast.Arg {
         _ = try self.expect(.lparen, "Expected '('");
         var args: std.ArrayList(ast.Arg) = .empty;
+        var seen_keyword = false;
         while (self.current().kind != .rparen and self.current().kind != .eof) {
             if (self.current().kind == .ident and self.peek(1).kind == .assign) {
                 const name_tok = self.advance();
-                _ = self.advance(); // '='
+                _ = self.advance();
                 const val = try self.parseExpr();
                 try args.append(self.allocator, .{ .name = name_tok.lexeme, .expr = val });
+                seen_keyword = true;
             } else {
+                if (seen_keyword) {
+                    return self.fail(error.UnexpectedToken, self.current(), "Positional argument cannot follow keyword argument");
+                }
                 const val = try self.parseExpr();
                 try args.append(self.allocator, .{ .name = null, .expr = val });
             }
@@ -558,10 +672,3 @@ const Parser = struct {
         return args.toOwnedSlice(self.allocator);
     }
 };
-
-fn isKeywordAsField(kind: TokenKind) bool {
-    return switch (kind) {
-        .kw_in, .kw_and, .kw_or, .kw_not, .kw_set, .kw_block, .kw_if, .kw_for, .kw_else, .kw_with, .kw_include, .kw_extends => true,
-        else => false,
-    };
-}

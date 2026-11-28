@@ -5,6 +5,21 @@ pub const Template = struct {
     extends: ?[]const u8 = null,
     nodes: []const Node,
     blocks: std.StringArrayHashMapUnmanaged([]const Node),
+    macros: []const Macro = &.{},
+};
+
+/// `{% macro name(a, b="default") %}...{% endmacro %}`
+pub const Macro = struct {
+    name: []const u8,
+    params: []const Param,
+    body: []const Node,
+    line: usize,
+    col: usize,
+
+    pub const Param = struct {
+        name: []const u8,
+        default: ?*const Expr,
+    };
 };
 
 pub const Node = struct {
@@ -128,6 +143,18 @@ pub const Expr = struct {
         call: struct {
             name: []const u8,
             args: []const Arg,
+        },
+        /// `value if cond else otherwise`
+        ternary: struct {
+            cond: *const Expr,
+            then: *const Expr,
+            otherwise: ?*const Expr,
+        },
+        /// `value is [not] name` (defined, none, empty, string, number, list, map, odd, even)
+        test_op: struct {
+            operand: *const Expr,
+            name: []const u8,
+            negated: bool,
         },
     };
 };

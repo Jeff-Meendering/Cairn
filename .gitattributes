@@ -1,0 +1,6 @@
+# Sources are LF everywhere so tests and embedded fixtures behave the same on Windows.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.gif binary
+*.webp binary

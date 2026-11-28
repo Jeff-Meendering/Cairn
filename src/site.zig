@@ -1,4 +1,5 @@
 const std = @import("std");
+const sorting = @import("sorting.zig");
 const Config = @import("config.zig").Config;
 const Diagnostics = @import("diagnostics.zig").Diagnostics;
 const fsutil = @import("fsutil.zig");
@@ -12,8 +13,14 @@ const defaults = @import("defaults.zig");
 const layouts = @import("layouts.zig");
 const content = @import("content.zig");
 const outputs = @import("outputs.zig");
+const html = @import("html.zig");
+const pool_mod = @import("pool.zig");
+const images = @import("images.zig");
 
 const Value = value_mod.Value;
+const Manifest = incremental.Manifest;
+
+pub const version = "0.6.0";
 
 pub const BuildOptions = struct {
     site_root: []const u8 = ".",
@@ -23,556 +30,1013 @@ pub const BuildOptions = struct {
     build_future: bool = false,
     minify: bool = false,
     parallel: bool = true,
+    threads: usize = 0,
+    force: bool = false,
+    timings: bool = false,
+};
+
+const StageTimer = struct {
+    io: std.Io,
+    enabled: bool,
+    last: std.Io.Timestamp,
+
+    fn init(io: std.Io, enabled: bool) StageTimer {
+        return .{ .io = io, .enabled = enabled, .last = std.Io.Clock.awake.now(io) };
+    }
+
+    fn mark(self: *StageTimer, stage: []const u8) void {
+        if (!self.enabled) return;
+        const now = std.Io.Clock.awake.now(self.io);
+        const us: i96 = @divFloor(now.nanoseconds - self.last.nanoseconds, 1000);
+        std.debug.print("  {s: <22} {d: >8.2} ms\n", .{ stage, @as(f64, @floatFromInt(us)) / 1000.0 });
+        self.last = now;
+    }
 };
 
 pub const BuildSummary = struct {
-    pages_written: usize = 0,
-    static_copied: usize = 0,
-    bundle_assets_copied: usize = 0,
-    aliases_written: usize = 0,
-    incremental_skipped: usize = 0,
+    pages: usize = 0,
+    static_files: usize = 0,
+    aliases: usize = 0,
+    images: usize = 0,
+    written: usize = 0,
+    unchanged: usize = 0,
+    removed: usize = 0,
     warnings: usize = 0,
+    up_to_date: bool = false,
 };
 
 const AssetRegistry = struct {
-    allocator: std.mem.Allocator,
     io: std.Io,
-    /// Map clean asset path (e.g. "css/style.css") -> { fingerprinted_rel_path, bytes }
-    entries: std.StringHashMapUnmanaged(Entry) = .empty,
+    arena: std.heap.ArenaAllocator,
+    base_path: []const u8,
+    mutex: std.Io.Mutex = .init,
+    sources: std.StringHashMapUnmanaged(Source) = .empty,
+    entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+    missing: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    const Source = union(enum) {
+        embedded: []const u8,
+        file: struct { root: []const u8, rel: []const u8 },
+    };
 
     const Entry = struct {
-        fingerprinted_rel: []const u8, // e.g. "css/style.1a2b3c4d.css"
-        url: []const u8, // e.g. "/css/style.1a2b3c4d.css"
+        fingerprinted_rel: []const u8,
+        url: []const u8,
         bytes: []const u8,
         hash: u64,
     };
 
-    fn loadFromSite(allocator: std.mem.Allocator, io: std.Io, static_files: []const content.StaticFile) !AssetRegistry {
-        var reg = AssetRegistry{ .allocator = allocator, .io = io };
-
-        // Register built-in default CSS & search JS first (site/theme static files override)
-        try reg.putBytes("css/style.css", defaults.default_style_css);
-        try reg.putBytes("js/search.js", defaults.default_search_js);
-
+    fn init(io: std.Io, base_path: []const u8, static_files: []const content.StaticFile) !AssetRegistry {
+        var reg = AssetRegistry{
+            .io = io,
+            .arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator),
+            .base_path = base_path,
+        };
+        errdefer reg.arena.deinit();
+        const a = reg.arena.allocator();
+        try reg.sources.put(a, "css/style.css", .{ .embedded = defaults.default_style_css });
+        try reg.sources.put(a, "js/search.js", .{ .embedded = defaults.default_search_js });
         for (static_files) |sf| {
-            var dir = fsutil.openDirPath(io, sf.abs_root, .{}) catch continue;
-            defer dir.close(io);
-            const data = fsutil.readFileAlloc(dir, io, sf.rel_path, allocator, 32 * 1024 * 1024) catch continue;
-            try reg.putBytes(sf.rel_path, data);
+            try reg.sources.put(a, sf.rel_path, .{ .file = .{ .root = sf.abs_root, .rel = sf.rel_path } });
         }
         return reg;
     }
 
-    fn putBytes(self: *AssetRegistry, rel_path: []const u8, bytes: []const u8) !void {
-        const clean = std.mem.trimStart(u8, rel_path, "/");
-        const h = std.hash.Wyhash.hash(0, bytes);
-        const ext = std.fs.path.extension(clean);
-        const stem = clean[0 .. clean.len - ext.len];
-        const hash32: u32 = @truncate(h);
-        const fp_rel = try std.fmt.allocPrint(self.allocator, "{s}.{x:0>8}{s}", .{ stem, hash32, ext });
-        const fp_url = try std.fmt.allocPrint(self.allocator, "/{s}", .{fp_rel});
-        try self.entries.put(self.allocator, try self.allocator.dupe(u8, clean), .{
-            .fingerprinted_rel = fp_rel,
-            .url = fp_url,
-            .bytes = bytes,
-            .hash = h,
-        });
+    fn deinit(self: *AssetRegistry) void {
+        self.arena.deinit();
     }
 
-    fn lookupFingerprint(self: *const AssetRegistry, path: []const u8) ?[]const u8 {
+    fn lookup(self: *AssetRegistry, path: []const u8) !?[]const u8 {
         const clean = std.mem.trimStart(u8, path, "/");
-        const entry = self.entries.get(clean) orelse return null;
-        return entry.url;
+        self.mutex.lockUncancelable(self.io);
+        if (self.entries.get(clean)) |entry| {
+            self.mutex.unlock(self.io);
+            return entry.url;
+        }
+        const source = self.sources.get(clean) orelse {
+            if (!self.missing.contains(clean)) {
+                const a = self.arena.allocator();
+                const duped = a.dupe(u8, clean) catch |err| {
+                    self.mutex.unlock(self.io);
+                    return err;
+                };
+                self.missing.put(a, duped, {}) catch |err| {
+                    self.mutex.unlock(self.io);
+                    return err;
+                };
+            }
+            self.mutex.unlock(self.io);
+            return null;
+        };
+        self.mutex.unlock(self.io);
+
+        // Read outside the lock so worker threads do not serialize on disk I/O.
+        const smp = std.heap.smp_allocator;
+        var owned_bytes: ?[]u8 = null;
+        defer if (owned_bytes) |b| smp.free(b);
+        const bytes: []const u8 = switch (source) {
+            .embedded => |b| b,
+            .file => |f| blk: {
+                var dir = try fsutil.openDirPath(self.io, f.root, .{});
+                defer dir.close(self.io);
+                const buf = try fsutil.readFileAlloc(dir, self.io, f.rel, smp, 256 * 1024 * 1024);
+                owned_bytes = buf;
+                break :blk buf;
+            },
+        };
+        const hash = std.hash.Wyhash.hash(0, bytes);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.entries.get(clean)) |entry| return entry.url;
+
+        const a = self.arena.allocator();
+        const stored_bytes = if (owned_bytes) |b| try a.dupe(u8, b) else bytes;
+        const ext = std.fs.path.extension(clean);
+        const stem = clean[0 .. clean.len - ext.len];
+        const fp_rel = try std.fmt.allocPrint(a, "{s}.{x:0>8}{s}", .{ stem, @as(u32, @truncate(hash)), ext });
+        const url = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.base_path, fp_rel });
+        try self.entries.put(a, try a.dupe(u8, clean), .{
+            .fingerprinted_rel = fp_rel,
+            .url = url,
+            .bytes = stored_bytes,
+            .hash = hash,
+        });
+        return url;
     }
 };
 
+const HookCtx = struct {
+    assets: *AssetRegistry,
+    images: *images.Pipeline,
+};
+
+fn imageValue(allocator: std.mem.Allocator, variant: images.Variant) !Value {
+    var map: value_mod.Map = .empty;
+    try map.ensureTotalCapacity(allocator, 3);
+    map.putAssumeCapacity("url", .{ .string = variant.url });
+    map.putAssumeCapacity("width", .{ .int_val = variant.width });
+    map.putAssumeCapacity("height", .{ .int_val = variant.height });
+    return .{ .map = map };
+}
+
 fn templateFunctionHook(
-    ctx_ptr: ?*const anyopaque,
+    ctx_ptr: ?*anyopaque,
     allocator: std.mem.Allocator,
     name: []const u8,
     args: []const Value,
 ) anyerror!?Value {
+    const hook: *HookCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    const base_path = hook.assets.base_path;
+
     if (std.mem.eql(u8, name, "fingerprint")) {
         if (args.len < 1) return .{ .string = "" };
         const raw = args[0].asString() orelse return .{ .string = "" };
-        const reg: *const AssetRegistry = @ptrCast(@alignCast(ctx_ptr.?));
-        if (reg.lookupFingerprint(raw)) |fp_url| {
-            return .{ .string = try allocator.dupe(u8, fp_url) };
-        }
-        const trimmed = std.mem.trimStart(u8, raw, "/");
-        return .{ .string = try std.fmt.allocPrint(allocator, "/{s}", .{trimmed}) };
+        if (try hook.assets.lookup(raw)) |url| return .{ .string = url };
+        return .{ .string = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_path, std.mem.trimStart(u8, raw, "/") }) };
+    }
+
+    const is_resize = std.mem.eql(u8, name, "resize");
+    if (is_resize or std.mem.eql(u8, name, "image")) {
+        if (args.len < 1) return .null_val;
+        const raw = args[0].asString() orelse return .null_val;
+        if (html.isExternalUrl(raw)) return try imageValue(allocator, .{ .url = raw, .width = 0, .height = 0 });
+        const width: u32 = if (is_resize and args.len >= 2) std.math.cast(u32, args[1].asInt() orelse 0) orelse 0 else 0;
+        const as_webp = is_resize and args.len >= 3 and std.ascii.eqlIgnoreCase(args[2].asString() orelse "", "webp");
+        if (try hook.images.variant(raw, width, if (as_webp) .webp else .same)) |variant| return try imageValue(allocator, variant);
+        const url = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_path, std.mem.trimStart(u8, raw, "/") });
+        return try imageValue(allocator, .{ .url = url, .width = 0, .height = 0 });
     }
     return null;
 }
 
-const RenderJob = struct {
-    manifest_key: []const u8,
+const OutputRegistry = struct {
+    allocator: std.mem.Allocator,
+    diagnostics: *Diagnostics,
+    owners: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    fn claim(self: *OutputRegistry, path: []const u8, owner: []const u8) !bool {
+        if (!fsutil.isSafeRelativePath(path)) {
+            try self.diagnostics.errFmt("invalid-output", owner, null, null, "Refusing to write '{s}': not a valid path inside the output directory", .{path});
+            return false;
+        }
+        const gop = try self.owners.getOrPut(self.allocator, path);
+        if (gop.found_existing) {
+            try self.diagnostics.errFmt("output-conflict", owner, null, null, "'{s}' is already produced by {s}; change the slug/url of one of them", .{ path, gop.value_ptr.* });
+            return false;
+        }
+        gop.value_ptr.* = owner;
+        return true;
+    }
+
+    fn claimIfFree(self: *OutputRegistry, path: []const u8, owner: []const u8) !bool {
+        if (!fsutil.isSafeRelativePath(path)) return false;
+        const gop = try self.owners.getOrPut(self.allocator, path);
+        if (gop.found_existing) return false;
+        gop.value_ptr.* = owner;
+        return true;
+    }
+};
+
+const Status = enum { pending, written, unchanged, failed };
+
+const Job = struct {
+    site: *const content.Site,
     output_path: []const u8,
     template_name: []const u8,
-    context: Value,
-    dep_hash: u64,
-    // Filled by worker
-    rendered_html: ?[]u8 = null,
+    kind: Kind,
+    status: Status = .pending,
+    hash: u64 = 0,
     err_info: ?template.ErrorInfo = null,
-    failed: bool = false,
+    io_error: ?anyerror = null,
+
+    const Kind = union(enum) {
+        page: usize,
+        list: List,
+        taxonomy: struct { page: Value, terms: Value },
+        simple: Value,
+    };
+
+    const List = struct {
+        page: Value,
+        indices: []const usize,
+        page_number: usize,
+        total_pages: usize,
+        total_items: usize,
+        prev: ?[]const u8,
+        next: ?[]const u8,
+    };
+};
+
+const RenderCtx = struct {
+    io: std.Io,
+    engine: *const template.Engine,
+    manifest: *const Manifest,
+    out_dir: std.Io.Dir,
+    jobs: []Job,
+    minify: bool,
+    force: bool,
+
+    fn task(self: *const RenderCtx, index: usize, worker: *pool_mod.Worker) void {
+        const job = &self.jobs[index];
+        self.renderOne(job, worker) catch |err| {
+            job.status = .failed;
+            if (job.err_info == null) job.io_error = err;
+        };
+    }
+
+    fn renderOne(self: *const RenderCtx, job: *Job, worker: *pool_mod.Worker) !void {
+        const sa = worker.scratch.allocator();
+
+        var ctx: value_mod.Map = .empty;
+        try ctx.ensureTotalCapacity(sa, 4);
+        const site = job.site;
+        ctx.putAssumeCapacity("site", site.value);
+        switch (job.kind) {
+            .page => |pi| ctx.putAssumeCapacity("page", try site.pages[pi].fullValue(sa, site)),
+            .simple => |page| ctx.putAssumeCapacity("page", page),
+            .taxonomy => |t| {
+                ctx.putAssumeCapacity("page", t.page);
+                ctx.putAssumeCapacity("terms", t.terms);
+            },
+            .list => |l| {
+                const items = try site.pageList(sa, l.indices);
+                var pag: value_mod.Map = .empty;
+                try pag.ensureTotalCapacity(sa, 8);
+                pag.putAssumeCapacity("pages", items);
+                pag.putAssumeCapacity("page_number", .{ .int_val = @intCast(l.page_number) });
+                pag.putAssumeCapacity("total_pages", .{ .int_val = @intCast(l.total_pages) });
+                pag.putAssumeCapacity("total_items", .{ .int_val = @intCast(l.total_items) });
+                pag.putAssumeCapacity("has_prev", .{ .bool_val = l.prev != null });
+                pag.putAssumeCapacity("has_next", .{ .bool_val = l.next != null });
+                if (l.prev) |u| pag.putAssumeCapacity("prev", .{ .string = u });
+                if (l.next) |u| pag.putAssumeCapacity("next", .{ .string = u });
+                ctx.putAssumeCapacity("page", l.page);
+                ctx.putAssumeCapacity("paginator", .{ .map = pag });
+                ctx.putAssumeCapacity("pages", items);
+            },
+        }
+
+        var err_info: template.ErrorInfo = .{};
+        const rendered = self.engine.render(sa, job.template_name, .{ .map = ctx }, &err_info) catch |err| {
+            if (err != error.OutOfMemory and err_info.message.len > 0) job.err_info = err_info;
+            return err;
+        };
+        const final = if (self.minify) try outputs.minifyHtml(sa, rendered) else rendered;
+
+        job.hash = std.hash.Wyhash.hash(0, final);
+        if (!self.force and self.manifest.isCurrent(self.io, self.out_dir, job.output_path, job.hash)) {
+            job.status = .unchanged;
+            return;
+        }
+        try fsutil.writeFileCreatingParents(self.out_dir, self.io, job.output_path, final);
+        job.status = .written;
+    }
+};
+
+const CopyJob = struct {
+    src_dir: usize,
+    src_path: []const u8,
+    dest_path: []const u8,
+    hash: u64,
+    status: Status = .pending,
+    io_error: ?anyerror = null,
+};
+
+const CopyCtx = struct {
+    io: std.Io,
+    out_dir: std.Io.Dir,
+    manifest: *const Manifest,
+    dirs: []const std.Io.Dir,
+    jobs: []CopyJob,
+    force: bool,
+
+    fn task(self: *const CopyCtx, index: usize, _: *pool_mod.Worker) void {
+        const job = &self.jobs[index];
+        if (!self.force and self.manifest.isCurrent(self.io, self.out_dir, job.dest_path, job.hash)) {
+            job.status = .unchanged;
+            return;
+        }
+        fsutil.copyFileCreatingParents(self.dirs[job.src_dir], job.src_path, self.out_dir, job.dest_path, self.io) catch |err| {
+            job.status = .failed;
+            job.io_error = err;
+            return;
+        };
+        job.status = .written;
+    }
+};
+
+const LinkState = struct {
+    images: *images.Pipeline,
+    site: *const content.Site,
+    page: *const content.Page,
+    diag: *Diagnostics,
+    display_path: []const u8,
+};
+
+fn resolveLink(ctx: ?*anyopaque, allocator: std.mem.Allocator, url: []const u8, is_image: bool) anyerror!?markdown.ResolvedLink {
+    const state: *LinkState = @ptrCast(@alignCast(ctx.?));
+    if (url.len == 0 or html.isExternalUrl(url)) return null;
+    const rewritten = try resolveUrl(state, allocator, url, is_image);
+    if (!is_image) return if (rewritten) |u| .{ .url = u } else null;
+
+    const config = &state.site.config;
+    const published = rewritten orelse url;
+    const cut = std.mem.indexOfAny(u8, published, "?#") orelse published.len;
+    const path_part = published[0..cut];
+    const as_webp = config.image_webp and (std.ascii.endsWithIgnoreCase(path_part, ".jpg") or std.ascii.endsWithIgnoreCase(path_part, ".jpeg"));
+    const variant: ?images.Variant = if (config.image_max_width > 0 or as_webp)
+        try state.images.variantQuiet(published, std.math.cast(u32, config.image_max_width) orelse std.math.maxInt(u32), if (as_webp) .webp else .same)
+    else
+        state.images.info(published);
+    if (variant) |v| {
+        const sized = config.image_dimensions and !std.ascii.endsWithIgnoreCase(v.url, ".svg");
+        const final_url = if (cut < published.len)
+            try std.fmt.allocPrint(allocator, "{s}{s}", .{ v.url, published[cut..] })
+        else
+            v.url;
+        return .{ .url = final_url, .width = if (sized) v.width else 0, .height = if (sized) v.height else 0 };
+    }
+    return if (rewritten) |u| .{ .url = u } else null;
+}
+
+fn resolveUrl(state: *LinkState, allocator: std.mem.Allocator, url: []const u8, is_image: bool) !?[]const u8 {
+    const base_path = state.site.config.base_path;
+    if (url[0] == '/') {
+        if (base_path.len == 0) return null;
+        const prefixed = std.mem.startsWith(u8, url, base_path) and
+            (url.len == base_path.len or url[base_path.len] == '/' or url[base_path.len] == '?' or url[base_path.len] == '#');
+        if (prefixed) return null;
+        return try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_path, url });
+    }
+
+    const cut = std.mem.indexOfAny(u8, url, "?#") orelse url.len;
+    const path_part = url[0..cut];
+    if (path_part.len == 0) return null;
+
+    const source_dir = paths.dirname(state.page.source_path);
+    const joined = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ source_dir, path_part });
+    const target_source = try paths.normalizeRelative(allocator, joined);
+    if (state.site.source_urls.get(target_source)) |target_url| {
+        return try std.fmt.allocPrint(allocator, "{s}{s}", .{ target_url, url[cut..] });
+    }
+
+    if (!is_image and std.ascii.endsWithIgnoreCase(path_part, ".md")) {
+        try state.diag.warnFmt("broken-link", state.display_path, null, "Link to '{s}' does not match any published page", .{url});
+    }
+    return null;
+}
+
+fn renderInnerMarkdown(ctx: ?*anyopaque, allocator: std.mem.Allocator, text: []const u8, fragments: []const []const u8) anyerror![]u8 {
+    const state: *const MarkdownTaskState = @ptrCast(@alignCast(ctx.?));
+    const res = try markdown.render(allocator, text, .{
+        .raw_html = state.raw_html,
+        .placeholders = fragments,
+        .resolve_link = resolveLink,
+        .link_ctx = state.link,
+    });
+    return @constCast(res.html);
+}
+
+const MarkdownTaskState = struct {
+    raw_html: bool,
+    link: *LinkState,
+};
+
+const MarkdownCtx = struct {
+    images: *images.Pipeline,
+    site: *content.Site,
+    engine: *const template.Engine,
+    diags: []Diagnostics,
+
+    fn task(self: *const MarkdownCtx, index: usize, worker: *pool_mod.Worker) void {
+        const diag = &self.diags[worker.index];
+        const page = &self.site.pages[index];
+        self.renderPage(page, worker, diag) catch |err| {
+            const display = std.fmt.allocPrint(worker.scratch.allocator(), "content/{s}", .{page.source_path}) catch page.source_path;
+            diag.errFmt("markdown-render", display, null, null, "{s}", .{@errorName(err)}) catch {};
+        };
+    }
+
+    fn renderPage(self: *const MarkdownCtx, page: *content.Page, worker: *pool_mod.Worker, diag: *Diagnostics) !void {
+        const sa = worker.scratch.allocator();
+        const keep = worker.keep.allocator();
+        const config = &self.site.config;
+        const display_path = try std.fmt.allocPrint(sa, "content/{s}", .{page.source_path});
+
+        var link_state = LinkState{ .images = self.images, .site = self.site, .page = page, .diag = diag, .display_path = display_path };
+        var task_state = MarkdownTaskState{ .raw_html = config.raw_html, .link = &link_state };
+
+        var base_ctx: value_mod.Map = .empty;
+        try base_ctx.ensureTotalCapacity(sa, 2);
+        base_ctx.putAssumeCapacity("site", self.site.value);
+        base_ctx.putAssumeCapacity("page", page.value);
+
+        const expanded = try shortcode.expand(sa, page.raw_body, .{
+            .engine = self.engine,
+            .base_context = .{ .map = base_ctx },
+            .source_path = display_path,
+            .diagnostics = diag,
+            .render_markdown_fn = renderInnerMarkdown,
+            .render_markdown_ctx = &task_state,
+        });
+
+        const res = try markdown.render(sa, expanded.text, .{
+            .raw_html = config.raw_html,
+            .summary_length = config.summary_length,
+            .highlight_code = true,
+            .placeholders = expanded.fragments,
+            .resolve_link = resolveLink,
+            .link_ctx = &link_state,
+        });
+
+        const toc = try keep.alloc(markdown.TocEntry, res.toc.len);
+        for (res.toc, toc) |src, *dst| {
+            dst.* = .{ .level = src.level, .id = try keep.dupe(u8, src.id), .text = try keep.dupe(u8, src.text) };
+        }
+        page.html = try keep.dupe(u8, res.html);
+        page.summary_html = try keep.dupe(u8, res.summary_html);
+        page.plain_text = try keep.dupe(u8, res.plain_text);
+        page.toc = toc;
+        page.word_count = res.word_count;
+        page.reading_time = res.reading_time_minutes;
+    }
 };
 
 pub fn buildSite(allocator: std.mem.Allocator, io: std.Io, options: BuildOptions, diagnostics: *Diagnostics) !BuildSummary {
     var summary = BuildSummary{};
+    const config = &options.config;
 
-    // 1. Load templates (defaults -> theme -> site layouts)
+    if (try fsutil.outputWouldClobberSource(allocator, io, options.site_root, options.out_dir)) {
+        try diagnostics.errFmt("unsafe-output", options.out_dir, null, null, "The output directory must not be the site directory or one of its parents", .{});
+        return error.BuildFailed;
+    }
+
+    var workers = try pool_mod.Pool.init(std.heap.smp_allocator, if (!options.parallel) 1 else options.threads);
+    defer workers.deinit();
+    var timer = StageTimer.init(io, options.timings);
+
     var loaded_templates = try layouts.loadAll(
         allocator,
         io,
         options.site_root,
-        options.config.theme,
-        options.config.base_url,
+        config.theme,
+        config.base_url,
+        config.base_path,
         diagnostics,
     );
+    const engine = &loaded_templates.engine;
+    timer.mark("load templates");
 
-    // 2. Load content, data, static files, sections, taxonomies
-    var site = try content.loadSite(allocator, io, options.site_root, options.config, .{
+    const sites = try content.loadSites(allocator, io, &workers, options.site_root, options.config, .{
         .build_drafts = options.build_drafts,
         .build_future = options.build_future,
     }, diagnostics);
+    if (diagnostics.hasErrors()) return error.BuildFailed;
+    timer.mark("load content");
 
-    // 3. Load incremental manifest & check full-site fast path BEFORE reading static assets or rendering Markdown
-    var manifest = incremental.Manifest.load(allocator, io, options.out_dir);
+    const manifest = Manifest.load(allocator, io, options.out_dir);
     var out_dir = try fsutil.prepareOutputDir(io, options.out_dir);
     defer out_dir.close(io);
 
-    const site_input_hash = computeSiteInputHash(&options, loaded_templates.templates_hash, &site);
-    const total_expected_pages = countExpectedPages(&site);
-    if (canSkipWholeSite(io, out_dir, &manifest, site_input_hash, &site.config)) {
-        summary.pages_written = total_expected_pages;
-        summary.incremental_skipped = total_expected_pages;
+    const input_hash = computeInputHash(&options, loaded_templates.templates_hash, sites);
+    timer.mark("check cache");
+    if (!options.force and manifest.input_hash != null and manifest.input_hash.? == input_hash and
+        fsutil.pathExists(out_dir, io, "index.html"))
+    {
+        summary.up_to_date = true;
+        summary.unchanged = manifest.entries.count();
         summary.warnings = diagnostics.warningCount();
         return summary;
     }
 
-    // 4. Build asset fingerprinting registry and attach function hook to template engine
-    var asset_reg = try AssetRegistry.loadFromSite(allocator, io, site.static_files);
-    loaded_templates.engine.fn_hook = templateFunctionHook;
-    loaded_templates.engine.fn_hook_ctx = &asset_reg;
+    var next = Manifest{};
+    var registry = OutputRegistry{ .allocator = allocator, .diagnostics = diagnostics };
 
-    // Compute global dependency hash for per-page incremental invalidation
-    const global_hash = computeGlobalHash(&options.config, loaded_templates.templates_hash, site.data_hash, site.structure_hash, &asset_reg, options.minify);
+    var asset_reg = try AssetRegistry.init(io, config.base_path, sites[0].static_files);
+    defer asset_reg.deinit();
+    const image_quality = std.math.cast(u8, config.image_quality) orelse 82;
+    var image_pipeline = images.Pipeline.init(io, config.base_path, image_quality);
+    defer image_pipeline.deinit();
+    for (sites[0].static_files) |sf| {
+        if (!images.Pipeline.isImagePath(sf.rel_path)) continue;
+        try image_pipeline.addSource(try sites[0].urlFor(allocator, sf.rel_path), sf.abs_root, sf.rel_path, sf.rel_path, sf.hash);
+    }
+    const content_root = try std.fs.path.join(allocator, &.{ options.site_root, "content" });
+    for (sites) |*site| {
+        for (site.assets) |asset| try image_pipeline.addSource(asset.url, content_root, asset.source_path, asset.dest_path, asset.hash);
+    }
 
-    // 5. Render markdown + shortcodes for all pages (parallel across threads with per-task arenas & diagnostics)
-    const pre_site_val = try site.buildSiteValue(allocator);
-    try renderMarkdownParallel(allocator, &site, &loaded_templates.engine, pre_site_val, options.parallel, diagnostics);
+    var hook_ctx = HookCtx{ .assets = &asset_reg, .images = &image_pipeline };
+    engine.fn_hook = templateFunctionHook;
+    engine.fn_hook_ctx = &hook_ctx;
+
+    for (sites) |*site| try site.buildValues(allocator, sites);
+    {
+        const diags = try allocator.alloc(Diagnostics, workers.workers.len);
+        for (diags, workers.workers) |*d, *w| d.* = Diagnostics.init(w.keep.allocator());
+        for (sites) |*site| {
+            const md_ctx = MarkdownCtx{ .images = &image_pipeline, .site = site, .engine = engine, .diags = diags };
+            workers.run(io, site.pages.len, &md_ctx, MarkdownCtx.task);
+        }
+        for (diags) |*d| try diagnostics.absorb(d);
+        diagnostics.sort();
+    }
     if (diagnostics.hasErrors()) return error.BuildFailed;
-
-    // Rebuild site Value now that summaries, TOC, word counts, and HTML are populated
-    const site_val = try site.buildSiteValue(allocator);
-
-    var valid_keys = std.StringHashMap(void).init(allocator);
-    defer valid_keys.deinit();
-
-    // 6. Build list of HTML template render jobs
-    var jobs: std.ArrayList(RenderJob) = .empty;
-    var sitemap_entries: std.ArrayList(outputs.SitemapEntry) = .empty;
-
-    // 6a. Regular single pages
-    for (site.regular_pages) |pi| {
-        const page = &site.pages[pi];
-        const tmpl_name = try layouts.resolveSingle(allocator, &loaded_templates.engine, page.section, page.page_type, page.layout);
-        var ctx = Value.emptyMap();
-        try ctx.put(allocator, "site", site_val);
-        try ctx.put(allocator, "page", try page.toFullValue(allocator, site.pages));
-
-        const mkey = try std.fmt.allocPrint(allocator, "page:{s}", .{page.source_path});
-        const job_hash = mixHash(global_hash, page.content_hash);
-        try valid_keys.put(mkey, {});
-        try sitemap_entries.append(allocator, .{ .url = page.url, .lastmod = page.lastmod orelse page.date });
-
-        if (manifest.canSkip(io, out_dir, mkey, job_hash, page.output_path)) {
-            summary.incremental_skipped += 1;
-            summary.pages_written += 1;
-        } else {
-            try jobs.append(allocator, .{
-                .manifest_key = mkey,
-                .output_path = page.output_path,
-                .template_name = tmpl_name,
-                .context = ctx,
-                .dep_hash = job_hash,
-            });
-        }
+    for (sites) |*site| {
+        for (site.pages) |*page| page.publishRendered();
     }
+    timer.mark("render markdown");
 
-    // 6b. Home page (+ pagination)
+    var plan = Plan{ .allocator = allocator, .engine = engine, .registry = &registry };
+    for (sites) |*site| try plan.addSite(site);
+
+    // Claim static files before generated extras so static/404.html or static/robots.txt wins.
+    var dirs: std.ArrayList(std.Io.Dir) = .empty;
+    defer for (dirs.items) |*d| d.close(io);
+    var copy_jobs: std.ArrayList(CopyJob) = .empty;
     {
-        const home_tmpl = layouts.resolveHome(&loaded_templates.engine);
-        const home_page_val = if (site.home_page) |hi|
-            try site.pages[hi].toFullValue(allocator, site.pages)
-        else blk: {
-            var m = Value.emptyMap();
-            try m.put(allocator, "title", .{ .string = site.config.title });
-            try m.put(allocator, "url", .{ .string = "/" });
-            try m.put(allocator, "description", .{ .string = site.config.description });
-            try m.put(allocator, "content", .{ .safe_string = "" });
-            break :blk m;
-        };
-        const home_extra_hash: u64 = if (site.home_page) |hi| site.pages[hi].content_hash else 0;
-        try appendPaginatedJobs(
-            allocator,
-            io,
-            out_dir,
-            &manifest,
-            &valid_keys,
-            &jobs,
-            &summary,
-            site_val,
-            home_page_val,
-            home_tmpl,
-            "",
-            site.regular_pages,
-            site.pages,
-            site.config.paginate,
-            mixHash(global_hash, home_extra_hash),
-        );
-        try sitemap_entries.append(allocator, .{ .url = "/", .lastmod = null });
-    }
-
-    // 6c. Section pages (+ pagination)
-    var sec_it = site.sections.iterator();
-    while (sec_it.next()) |entry| {
-        const sec = entry.value_ptr.*;
-        const layout_ovr = if (sec.index_page) |si| site.pages[si].layout else null;
-        const sec_tmpl = try layouts.resolveSection(allocator, &loaded_templates.engine, sec.path, layout_ovr);
-        const sec_page_val = if (sec.index_page) |si|
-            try site.pages[si].toFullValue(allocator, site.pages)
-        else blk: {
-            var m = Value.emptyMap();
-            try m.put(allocator, "title", .{ .string = sec.title });
-            try m.put(allocator, "url", .{ .string = sec.url });
-            try m.put(allocator, "section", .{ .string = sec.path });
-            try m.put(allocator, "content", .{ .safe_string = "" });
-            break :blk m;
-        };
-        const sec_extra_hash: u64 = if (sec.index_page) |si| site.pages[si].content_hash else 0;
-        try appendPaginatedJobs(
-            allocator,
-            io,
-            out_dir,
-            &manifest,
-            &valid_keys,
-            &jobs,
-            &summary,
-            site_val,
-            sec_page_val,
-            sec_tmpl,
-            sec.path,
-            sec.pages.items,
-            site.pages,
-            site.config.paginate,
-            mixHash(global_hash, sec_extra_hash),
-        );
-        try sitemap_entries.append(allocator, .{ .url = sec.url, .lastmod = null });
-    }
-
-    // 6d. Taxonomy & term pages
-    var tax_it = site.taxonomies.iterator();
-    while (tax_it.next()) |tentry| {
-        const tax = tentry.value_ptr.*;
-        const tax_tmpl = try layouts.resolveTaxonomy(allocator, &loaded_templates.engine, tax.plural);
-        const term_tmpl = try layouts.resolveTerm(allocator, &loaded_templates.engine, tax.plural, tax.singular);
-
-        var terms_val = Value.emptyList();
-        var term_it = tax.terms.iterator();
-        while (term_it.next()) |te| {
-            var tm = Value.emptyMap();
-            try tm.put(allocator, "name", .{ .string = te.value_ptr.name });
-            try tm.put(allocator, "slug", .{ .string = te.value_ptr.slug });
-            try tm.put(allocator, "url", .{ .string = te.value_ptr.url });
-            try tm.put(allocator, "count", .{ .int_val = @intCast(te.value_ptr.pages.items.len) });
-            try terms_val.list.append(allocator, tm);
-
-            // Individual term page (+ pagination)
-            var term_page = Value.emptyMap();
-            try term_page.put(allocator, "title", .{ .string = te.value_ptr.name });
-            try term_page.put(allocator, "url", .{ .string = te.value_ptr.url });
-            try term_page.put(allocator, "taxonomy", .{ .string = tax.plural });
-            try term_page.put(allocator, "content", .{ .safe_string = "" });
-
-            const term_prefix = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tax.plural, te.value_ptr.slug });
-            try appendPaginatedJobs(
-                allocator,
-                io,
-                out_dir,
-                &manifest,
-                &valid_keys,
-                &jobs,
-                &summary,
-                site_val,
-                term_page,
-                term_tmpl,
-                term_prefix,
-                te.value_ptr.pages.items,
-                site.pages,
-                site.config.paginate,
-                global_hash,
-            );
-            try sitemap_entries.append(allocator, .{ .url = te.value_ptr.url, .lastmod = null });
+        var root_index = std.StringHashMapUnmanaged(usize).empty;
+        for (sites[0].static_files) |sf| {
+            const gop = try root_index.getOrPut(allocator, sf.abs_root);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = dirs.items.len;
+                try dirs.append(allocator, try fsutil.openDirPath(io, sf.abs_root, .{}));
+            }
+            const owner = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sf.abs_root, sf.rel_path });
+            if (!try registry.claim(sf.rel_path, owner)) continue;
+            try copy_jobs.append(allocator, .{ .src_dir = gop.value_ptr.*, .src_path = sf.rel_path, .dest_path = sf.rel_path, .hash = sf.hash });
         }
-
-        // Taxonomy overview page: /<plural>/index.html
-        var tax_page = Value.emptyMap();
-        try tax_page.put(allocator, "title", .{ .string = try content.humanizeName(allocator, tax.plural) });
-        try tax_page.put(allocator, "url", .{ .string = tax.url });
-        try tax_page.put(allocator, "content", .{ .safe_string = "" });
-
-        var tctx = Value.emptyMap();
-        try tctx.put(allocator, "site", site_val);
-        try tctx.put(allocator, "page", tax_page);
-        try tctx.put(allocator, "terms", terms_val);
-
-        const tax_out = try std.fmt.allocPrint(allocator, "{s}/index.html", .{tax.plural});
-        const tax_key = try std.fmt.allocPrint(allocator, "tax:{s}", .{tax.plural});
-        try valid_keys.put(tax_key, {});
-        if (manifest.canSkip(io, out_dir, tax_key, global_hash, tax_out)) {
-            summary.incremental_skipped += 1;
-            summary.pages_written += 1;
-        } else {
-            try jobs.append(allocator, .{
-                .manifest_key = tax_key,
-                .output_path = tax_out,
-                .template_name = tax_tmpl,
-                .context = tctx,
-                .dep_hash = global_hash,
-            });
-        }
-    }
-
-    // 6e. 404.html & /search/index.html
-    {
-        var p404 = Value.emptyMap();
-        try p404.put(allocator, "title", .{ .string = "404 Not Found" });
-        try p404.put(allocator, "url", .{ .string = "/404.html" });
-        var ctx404 = Value.emptyMap();
-        try ctx404.put(allocator, "site", site_val);
-        try ctx404.put(allocator, "page", p404);
-        const k404 = "special:404";
-        try valid_keys.put(k404, {});
-        if (manifest.canSkip(io, out_dir, k404, global_hash, "404.html")) {
-            summary.incremental_skipped += 1;
-            summary.pages_written += 1;
-        } else {
-            try jobs.append(allocator, .{
-                .manifest_key = k404,
-                .output_path = "404.html",
-                .template_name = layouts.resolve404(&loaded_templates.engine),
-                .context = ctx404,
-                .dep_hash = global_hash,
-            });
-        }
-
-        if (site.config.enable_search and loaded_templates.engine.hasTemplate("search.html")) {
-            var ps = Value.emptyMap();
-            try ps.put(allocator, "title", .{ .string = "Search" });
-            try ps.put(allocator, "url", .{ .string = "/search/" });
-            var ctxs = Value.emptyMap();
-            try ctxs.put(allocator, "site", site_val);
-            try ctxs.put(allocator, "page", ps);
-            const ks = "special:search";
-            try valid_keys.put(ks, {});
-            if (manifest.canSkip(io, out_dir, ks, global_hash, "search/index.html")) {
-                summary.incremental_skipped += 1;
-                summary.pages_written += 1;
-            } else {
-                try jobs.append(allocator, .{
-                    .manifest_key = ks,
-                    .output_path = "search/index.html",
-                    .template_name = "search.html",
-                    .context = ctxs,
-                    .dep_hash = global_hash,
-                });
+        var content_index: ?usize = null;
+        for (sites) |*site| {
+            for (site.assets) |asset| {
+                if (content_index == null) {
+                    content_index = dirs.items.len;
+                    try dirs.append(allocator, try fsutil.openDirPath(io, content_root, .{}));
+                }
+                const owner = try std.fmt.allocPrint(allocator, "content/{s}", .{asset.source_path});
+                if (!try registry.claim(asset.dest_path, owner)) continue;
+                try copy_jobs.append(allocator, .{ .src_dir = content_index.?, .src_path = asset.source_path, .dest_path = asset.dest_path, .hash = asset.hash });
             }
         }
     }
 
-    // 7. Execute all HTML template render jobs in parallel with per-task arena allocators!
-    try executeRenderJobsParallel(&loaded_templates.engine, jobs.items, options.minify, options.parallel);
+    if (try registry.claimIfFree("404.html", "the 404 page")) {
+        var p404 = Value.emptyMap();
+        try p404.map.put(allocator, "title", .{ .string = "404 Not Found" });
+        try p404.map.put(allocator, "url", .{ .string = try sites[0].urlFor(allocator, "404.html") });
+        try p404.map.put(allocator, "kind", .{ .string = "404" });
+        try plan.jobs.append(allocator, .{
+            .site = &sites[0],
+            .output_path = "404.html",
+            .template_name = layouts.resolve404(engine, sites[0].lang.code),
+            .kind = .{ .simple = p404 },
+        });
+    }
+    for (sites) |*site| {
+        if (!site.config.enable_search or !engine.hasTemplateForLang("search.html", site.lang.code)) continue;
+        const search_out = try site.outRel(allocator, "search/index.html");
+        if (!try registry.claimIfFree(search_out, "the search page")) continue;
+        var ps = Value.emptyMap();
+        try ps.map.put(allocator, "title", .{ .string = "Search" });
+        try ps.map.put(allocator, "url", .{ .string = try site.urlFor(allocator, try site.outRel(allocator, "search/")) });
+        try ps.map.put(allocator, "kind", .{ .string = "search" });
+        try plan.jobs.append(allocator, .{ .site = site, .output_path = search_out, .template_name = "search.html", .kind = .{ .simple = ps } });
+    }
+    if (diagnostics.hasErrors()) return error.BuildFailed;
+    const jobs = plan.jobs.items;
 
-    // Write rendered outputs & update manifest
-    for (jobs.items) |*job| {
-        if (job.failed) {
-            if (job.err_info) |ei| {
-                try diagnostics.errAt("template-render", ei.template_name, ei.line, ei.column, ei.message);
-            } else {
-                try diagnostics.err("template-render", job.template_name, null, "Template rendering failed");
+    const render_ctx = RenderCtx{
+        .io = io,
+        .engine = engine,
+        .manifest = &manifest,
+        .out_dir = out_dir,
+        .jobs = jobs,
+        .minify = options.minify,
+        .force = options.force,
+    };
+    timer.mark("plan pages");
+    workers.run(io, jobs.len, &render_ctx, RenderCtx.task);
+    timer.mark("render + write pages");
+
+    for (jobs) |*job| {
+        switch (job.status) {
+            .written => summary.written += 1,
+            .unchanged => summary.unchanged += 1,
+            .pending, .failed => {
+                if (job.err_info) |ei| {
+                    const tmpl_path = try std.fmt.allocPrint(allocator, "layouts/{s}", .{ei.template_name});
+                    try diagnostics.errFmt("template-render", tmpl_path, ei.line, ei.column, "{s} (while rendering {s})", .{ ei.message, job.output_path });
+                } else {
+                    const err = job.io_error orelse error.Unexpected;
+                    try diagnostics.errFmt("write-failed", job.output_path, null, null, "{s}", .{@errorName(err)});
+                }
+                continue;
+            },
+        }
+        try next.entries.put(allocator, job.output_path, job.hash);
+    }
+    summary.pages = jobs.len;
+
+    const copy_ctx = CopyCtx{ .io = io, .out_dir = out_dir, .manifest = &manifest, .dirs = dirs.items, .jobs = copy_jobs.items, .force = options.force };
+    workers.run(io, copy_jobs.items.len, &copy_ctx, CopyCtx.task);
+    for (copy_jobs.items) |*job| {
+        switch (job.status) {
+            .written => summary.written += 1,
+            .unchanged => summary.unchanged += 1,
+            .pending, .failed => {
+                try diagnostics.errFmt("copy-failed", job.src_path, null, null, "Could not copy to {s}: {s}", .{ job.dest_path, @errorName(job.io_error orelse error.Unexpected) });
+                continue;
+            },
+        }
+        try next.entries.put(allocator, job.dest_path, job.hash);
+    }
+    summary.static_files = copy_jobs.items.len;
+    timer.mark("copy static files");
+
+    const unknown_images = try sortedKeys(allocator, image_pipeline.unknown.keys());
+    for (unknown_images) |name| {
+        try diagnostics.warnFmt("unknown-image", name, null, "image()/resize() was given '{s}', which is not an image in static/ or a page bundle", .{name});
+    }
+    for (image_pipeline.jobs.values()) |*job| {
+        if (!try registry.claimIfFree(job.dest_path, "a resized image")) job.status = .unchanged;
+    }
+    image_pipeline.run(&workers, out_dir, &manifest, options.force);
+    var resized_count: usize = 0;
+    for (image_pipeline.jobs.values()) |*job| {
+        const owned = if (registry.owners.get(job.dest_path)) |owner| std.mem.eql(u8, owner, "a resized image") else false;
+        if (!owned) continue;
+        resized_count += 1;
+        switch (job.status) {
+            .written => summary.written += 1,
+            .unchanged => summary.unchanged += 1,
+            .copied_original => {
+                summary.written += 1;
+                try diagnostics.warnFmt("image-not-resized", job.rel, null, "Could not be resized (unsupported or damaged file); the original was published instead", .{});
+            },
+            .pending, .failed => {
+                try diagnostics.errFmt("image-failed", job.rel, null, null, "Could not write {s}: {s}", .{ job.dest_path, @errorName(job.failure orelse error.Unexpected) });
+                continue;
+            },
+        }
+        try next.entries.put(allocator, job.dest_path, job.hash);
+    }
+    summary.images = resized_count;
+    if (resized_count > 0) timer.mark("resize images");
+
+    var emitter = Emitter{
+        .allocator = allocator,
+        .io = io,
+        .out_dir = out_dir,
+        .manifest = &manifest,
+        .next = &next,
+        .summary = &summary,
+        .force = options.force,
+    };
+
+    const missing_assets = try sortedKeys(allocator, asset_reg.missing.keys());
+    for (missing_assets) |name| {
+        try diagnostics.warnFmt("unknown-asset", name, null, "fingerprint('{s}') does not match any file in static/", .{name});
+    }
+    for (asset_reg.entries.values()) |entry| {
+        if (!try registry.claimIfFree(entry.fingerprinted_rel, "fingerprint()")) continue;
+        try emitter.emit(entry.fingerprinted_rel, entry.bytes);
+    }
+
+    for (sites) |*site| {
+        for (site.pages) |*page| {
+            for (page.aliases) |alias| {
+                const alias_out = if (std.ascii.endsWithIgnoreCase(alias, ".html"))
+                    alias
+                else
+                    try std.fmt.allocPrint(allocator, "{s}/index.html", .{alias});
+                if (!try registry.claimIfFree(alias_out, "an alias")) {
+                    const display = try std.fmt.allocPrint(allocator, "content/{s}", .{page.source_path});
+                    try diagnostics.warnFmt("alias-conflict", display, null, "Alias '{s}' is ignored: {s} is already produced by {s}", .{
+                        alias, alias_out, registry.owners.get(alias_out) orelse "another page",
+                    });
+                    continue;
+                }
+                try emitter.emit(alias_out, try outputs.generateAliasRedirect(allocator, page.url));
+                summary.aliases += 1;
+            }
+        }
+    }
+
+    for (sites) |*site| {
+        if (site.config.enable_rss) {
+            const site_feed = try site.outRel(allocator, "rss.xml");
+            if (try registry.claimIfFree(site_feed, "the site feed")) {
+                const items = try buildFeedItems(allocator, site.regular_pages, site.pages);
+                try emitter.emit(site_feed, try outputs.generateRss(allocator, site.config, site.config.title, try site.urlFor(allocator, site_feed), items));
+            }
+            for (site.sections.values()) |*sec| {
+                const feed_dir = sectionUrlPrefix(site, sec);
+                const feed_out = if (feed_dir.len > 0) try std.fmt.allocPrint(allocator, "{s}/rss.xml", .{feed_dir}) else "rss.xml";
+                if (!try registry.claimIfFree(feed_out, "a section feed")) continue;
+                const items = try buildFeedItems(allocator, sec.pages.items, site.pages);
+                const feed_title = try std.fmt.allocPrint(allocator, "{s} · {s}", .{ sec.title, site.config.title });
+                try emitter.emit(feed_out, try outputs.generateRss(allocator, site.config, feed_title, try site.urlFor(allocator, feed_out), items));
+            }
+        }
+        if (site.config.enable_search) {
+            const index_out = try site.outRel(allocator, "search-index.json");
+            if (!try registry.claimIfFree(index_out, "the search index")) continue;
+            var recs: std.ArrayList(outputs.SearchRecord) = .empty;
+            try recs.ensureTotalCapacity(allocator, site.regular_pages.len);
+            const body_limit = searchBodyLimit(site);
+            for (site.regular_pages) |pi| {
+                const p = &site.pages[pi];
+                recs.appendAssumeCapacity(.{
+                    .title = p.title,
+                    .url = p.url,
+                    .section = p.section,
+                    .date = p.date,
+                    .description = p.description,
+                    .tags = p.taxonomies.get("tags") orelse &.{},
+                    .toc = p.toc,
+                    .body = truncateText(p.plain_text, body_limit),
+                });
+            }
+            try emitter.emit(index_out, try outputs.generateSearchIndex(allocator, recs.items));
+        }
+    }
+    if (config.enable_sitemap and try registry.claimIfFree("sitemap.xml", "the sitemap")) {
+        try emitter.emit("sitemap.xml", try outputs.generateSitemap(allocator, sites[0].config, plan.sitemap.items));
+    }
+    if (config.enable_robots and try registry.claimIfFree("robots.txt", "robots.txt")) {
+        try emitter.emit("robots.txt", try outputs.generateRobotsTxt(allocator, sites[0].config));
+    }
+    timer.mark("feeds + search index");
+
+    const failed = diagnostics.hasErrors();
+    var old_it = manifest.entries.iterator();
+    while (old_it.next()) |entry| {
+        if (failed) {
+            if (!next.entries.contains(entry.key_ptr.*)) {
+                try next.entries.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
             }
             continue;
         }
-        if (job.rendered_html) |html| {
-            defer std.heap.smp_allocator.free(html);
-            try fsutil.writeFileCreatingParents(out_dir, io, job.output_path, html);
-            try manifest.update(allocator, job.manifest_key, job.dep_hash, job.output_path);
-            summary.pages_written += 1;
-        }
+        if (registry.owners.contains(entry.key_ptr.*)) continue;
+        if (fsutil.deleteFileAndEmptyParents(out_dir, io, entry.key_ptr.*)) summary.removed += 1;
     }
-
-    if (diagnostics.hasErrors()) return error.BuildFailed;
-
-    // 8. Write static assets + fingerprinted assets
-    var asset_it = asset_reg.entries.iterator();
-    while (asset_it.next()) |aentry| {
-        const clean_rel = aentry.key_ptr.*;
-        const entry = aentry.value_ptr.*;
-
-        // Write normal path (e.g. css/style.css)
-        const skey = try std.fmt.allocPrint(allocator, "static:{s}", .{clean_rel});
-        try valid_keys.put(skey, {});
-        if (!manifest.canSkip(io, out_dir, skey, entry.hash, clean_rel)) {
-            try fsutil.writeFileCreatingParents(out_dir, io, clean_rel, entry.bytes);
-            try manifest.update(allocator, skey, entry.hash, clean_rel);
-            summary.static_copied += 1;
-        }
-
-        // Write fingerprinted path (e.g. css/style.<hash>.css)
-        const fpkey = try std.fmt.allocPrint(allocator, "fp:{s}", .{clean_rel});
-        try valid_keys.put(fpkey, {});
-        if (!manifest.canSkip(io, out_dir, fpkey, entry.hash, entry.fingerprinted_rel)) {
-            if (manifest.previousOutput(fpkey)) |old_fp| {
-                if (!std.mem.eql(u8, old_fp, entry.fingerprinted_rel)) {
-                    fsutil.deleteFileIfExists(out_dir, io, old_fp) catch {};
-                }
-            }
-            try fsutil.writeFileCreatingParents(out_dir, io, entry.fingerprinted_rel, entry.bytes);
-            try manifest.update(allocator, fpkey, entry.hash, entry.fingerprinted_rel);
-        }
-    }
-
-    // 9. Copy colocated leaf/branch bundle assets
-    const content_dir_path = try std.fs.path.join(allocator, &.{ options.site_root, "content" });
-    if (fsutil.openDirPath(io, content_dir_path, .{})) |cdir_val| {
-        var content_dir = cdir_val;
-        defer content_dir.close(io);
-        for (site.pages) |page| {
-            for (page.bundle_assets) |ba| {
-                const bkey = try std.fmt.allocPrint(allocator, "bundle:{s}", .{ba.source_path});
-                try valid_keys.put(bkey, {});
-                if (!manifest.canSkip(io, out_dir, bkey, ba.hash, ba.dest_path)) {
-                    const bytes = try fsutil.readFileAlloc(content_dir, io, ba.source_path, allocator, 64 * 1024 * 1024);
-                    try fsutil.writeFileCreatingParents(out_dir, io, ba.dest_path, bytes);
-                    try manifest.update(allocator, bkey, ba.hash, ba.dest_path);
-                    summary.bundle_assets_copied += 1;
-                }
-            }
-        }
-    } else |_| {}
-
-    // 10. Generate alias redirect HTML pages
-    for (site.pages) |page| {
-        for (page.aliases) |alias_raw| {
-            const clean = std.mem.trim(u8, alias_raw, "/");
-            if (clean.len == 0) continue;
-            const alias_out = if (std.mem.endsWith(u8, clean, ".html"))
-                try allocator.dupe(u8, clean)
-            else
-                try std.fmt.allocPrint(allocator, "{s}/index.html", .{clean});
-            const akey = try std.fmt.allocPrint(allocator, "alias:{s}", .{alias_out});
-            const ahash = std.hash.Wyhash.hash(0, page.url);
-            try valid_keys.put(akey, {});
-            if (!manifest.canSkip(io, out_dir, akey, ahash, alias_out)) {
-                const redirect_html = try outputs.generateAliasRedirect(allocator, page.url);
-                try fsutil.writeFileCreatingParents(out_dir, io, alias_out, redirect_html);
-                try manifest.update(allocator, akey, ahash, alias_out);
-            }
-            summary.aliases_written += 1;
-        }
-    }
-
-    // 11. Generate RSS feeds (site + per-section), sitemap.xml, robots.txt, search-index.json
-    if (site.config.enable_rss) {
-        const all_items = try buildFeedItems(allocator, site.regular_pages, site.pages);
-        const site_rss = try outputs.generateRss(allocator, site.config, site.config.title, "/rss.xml", all_items);
-        try fsutil.writeFileCreatingParents(out_dir, io, "rss.xml", site_rss);
-
-        var s_it = site.sections.iterator();
-        while (s_it.next()) |entry| {
-            const sec = entry.value_ptr.*;
-            const sec_items = try buildFeedItems(allocator, sec.pages.items, site.pages);
-            const feed_title = try std.fmt.allocPrint(allocator, "{s} · {s}", .{ sec.title, site.config.title });
-            const feed_url = try std.fmt.allocPrint(allocator, "/{s}/rss.xml", .{sec.path});
-            const feed_out = try std.fmt.allocPrint(allocator, "{s}/rss.xml", .{sec.path});
-            const sec_rss = try outputs.generateRss(allocator, site.config, feed_title, feed_url, sec_items);
-            try fsutil.writeFileCreatingParents(out_dir, io, feed_out, sec_rss);
-        }
-    }
-
-    if (site.config.enable_sitemap) {
-        const sitemap_xml = try outputs.generateSitemap(allocator, site.config, sitemap_entries.items);
-        try fsutil.writeFileCreatingParents(out_dir, io, "sitemap.xml", sitemap_xml);
-    }
-
-    if (site.config.enable_robots) {
-        const robots = try outputs.generateRobotsTxt(allocator, site.config);
-        try fsutil.writeFileCreatingParents(out_dir, io, "robots.txt", robots);
-    }
-
-    if (site.config.enable_search) {
-        var recs: std.ArrayList(outputs.SearchRecord) = .empty;
-        for (site.regular_pages) |pi| {
-            const p = &site.pages[pi];
-            const tags = p.taxonomies.get("tags") orelse &.{};
-            try recs.append(allocator, .{
-                .title = p.title,
-                .url = p.url,
-                .section = p.section,
-                .date = p.date,
-                .description = p.description,
-                .tags = tags,
-                .toc = p.toc,
-                .body = p.plain_text,
-            });
-        }
-        const search_json = try outputs.generateSearchIndex(allocator, recs.items);
-        try fsutil.writeFileCreatingParents(out_dir, io, "search-index.json", search_json);
-    }
-
-    // 12. Record global site hash, prune stale outputs & persist manifest
-    try valid_keys.put("site:global", {});
-    try manifest.update(allocator, "site:global", site_input_hash, "index.html");
-    _ = try manifest.removeStale(allocator, io, out_dir, &valid_keys);
-    try manifest.save(allocator, io, out_dir);
+    next.input_hash = if (failed) null else input_hash;
+    try next.save(allocator, io, out_dir);
+    timer.mark("cleanup + manifest");
 
     summary.warnings = diagnostics.warningCount();
+    if (failed) return error.BuildFailed;
     return summary;
 }
 
-fn buildFeedItems(allocator: std.mem.Allocator, indices: []const usize, pages: []const content.Page) ![]outputs.FeedItem {
-    var items: std.ArrayList(outputs.FeedItem) = .empty;
-    for (indices) |pi| {
-        const p = &pages[pi];
-        try items.append(allocator, .{
-            .title = p.title,
-            .url = p.url,
-            .description = if (p.description.len > 0) p.description else p.summary_html,
-            .content_html = p.html,
-            .date = p.date,
-        });
-    }
-    return items.toOwnedSlice(allocator);
+fn sortedKeys(allocator: std.mem.Allocator, keys: []const []const u8) ![]const []const u8 {
+    const copy = try allocator.dupe([]const u8, keys);
+    sorting.sort([]const u8, copy, {}, sorting.lessThanString);
+    return copy;
 }
 
-fn appendPaginatedJobs(
+fn sectionUrlPrefix(site: *const content.Site, sec: *const content.Section) []const u8 {
+    const si = sec.index_page orelse return sec.url_path;
+    const out = site.pages[si].output_path;
+    if (!std.ascii.eqlIgnoreCase(paths.basename(out), "index.html")) return sec.url_path;
+    return paths.dirname(out);
+}
+
+const Plan = struct {
+    allocator: std.mem.Allocator,
+    engine: *const template.Engine,
+    registry: *OutputRegistry,
+    jobs: std.ArrayList(Job) = .empty,
+    sitemap: std.ArrayList(outputs.SitemapEntry) = .empty,
+
+    fn addSite(self: *Plan, site: *const content.Site) !void {
+        const allocator = self.allocator;
+        const engine = self.engine;
+        const config = &site.config;
+        const lang = site.lang.code;
+
+        for (site.regular_pages) |pi| {
+            const page = &site.pages[pi];
+            const owner = try std.fmt.allocPrint(allocator, "content/{s}", .{page.source_path});
+            if (!try self.registry.claim(page.output_path, owner)) continue;
+            try self.jobs.append(allocator, .{
+                .site = site,
+                .output_path = page.output_path,
+                .template_name = try layouts.resolveSingle(allocator, engine, page.section_path, page.page_type, page.layout, lang),
+                .kind = .{ .page = pi },
+            });
+            try self.sitemap.append(allocator, .{ .url = page.url, .lastmod = page.lastmod orelse page.date });
+        }
+
+        {
+            const home_url = try site.homeUrl(allocator);
+            const home_val = if (site.home_page) |hi| try site.pages[hi].fullValue(allocator, site) else blk: {
+                var m = Value.emptyMap();
+                try m.map.put(allocator, "title", .{ .string = config.title });
+                try m.map.put(allocator, "url", .{ .string = home_url });
+                try m.map.put(allocator, "permalink", .{ .string = try config.absUrl(allocator, home_url) });
+                try m.map.put(allocator, "kind", .{ .string = "home" });
+                try m.map.put(allocator, "lang", .{ .string = lang });
+                try m.map.put(allocator, "description", .{ .string = config.description });
+                try m.map.put(allocator, "content", .{ .safe_string = "" });
+                break :blk m;
+            };
+            const owner = if (site.home_page) |hi| try std.fmt.allocPrint(allocator, "content/{s}", .{site.pages[hi].source_path}) else "the home page";
+            try appendListJobs(allocator, site, self.registry, &self.jobs, owner, home_val, layouts.resolveHome(engine, lang), site.lang.prefix, site.regular_pages);
+            try self.sitemap.append(allocator, .{ .url = home_url, .lastmod = null });
+        }
+
+        for (site.sections.values()) |*sec| {
+            const layout_ovr = if (sec.index_page) |si| site.pages[si].layout else null;
+            const sec_val = if (sec.index_page) |si| try site.pages[si].fullValue(allocator, site) else blk: {
+                var m = Value.emptyMap();
+                try m.map.put(allocator, "title", .{ .string = sec.title });
+                try m.map.put(allocator, "url", .{ .string = sec.url });
+                try m.map.put(allocator, "permalink", .{ .string = try config.absUrl(allocator, sec.url) });
+                try m.map.put(allocator, "kind", .{ .string = "section" });
+                try m.map.put(allocator, "lang", .{ .string = lang });
+                try m.map.put(allocator, "section", .{ .string = content.firstSegment(sec.path) });
+                try m.map.put(allocator, "section_path", .{ .string = sec.path });
+                try m.map.put(allocator, "content", .{ .safe_string = "" });
+                break :blk m;
+            };
+            const url_prefix = sectionUrlPrefix(site, sec);
+            const owner = try std.fmt.allocPrint(allocator, "section content/{s}/", .{sec.path});
+            try appendListJobs(allocator, site, self.registry, &self.jobs, owner, sec_val, try layouts.resolveSection(allocator, engine, sec.path, layout_ovr, lang), url_prefix, sec.pages.items);
+            try self.sitemap.append(allocator, .{ .url = sec.url, .lastmod = null });
+        }
+
+        for (site.taxonomies.values()) |*tax| {
+            const owner = try std.fmt.allocPrint(allocator, "taxonomy '{s}'", .{tax.plural});
+            const term_tmpl = try layouts.resolveTerm(allocator, engine, tax.plural, tax.singular, lang);
+            for (tax.terms.values()) |*term| {
+                var term_page = Value.emptyMap();
+                try term_page.map.put(allocator, "title", .{ .string = term.name });
+                try term_page.map.put(allocator, "url", .{ .string = term.url });
+                try term_page.map.put(allocator, "permalink", .{ .string = try config.absUrl(allocator, term.url) });
+                try term_page.map.put(allocator, "kind", .{ .string = "term" });
+                try term_page.map.put(allocator, "lang", .{ .string = lang });
+                try term_page.map.put(allocator, "taxonomy", .{ .string = tax.plural });
+                try term_page.map.put(allocator, "content", .{ .safe_string = "" });
+                const prefix = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tax.url_path, term.slug });
+                try appendListJobs(allocator, site, self.registry, &self.jobs, owner, term_page, term_tmpl, prefix, term.pages.items);
+                try self.sitemap.append(allocator, .{ .url = term.url, .lastmod = null });
+            }
+
+            var tax_page = Value.emptyMap();
+            try tax_page.map.put(allocator, "title", .{ .string = try content.humanizeName(allocator, tax.plural) });
+            try tax_page.map.put(allocator, "url", .{ .string = tax.url });
+            try tax_page.map.put(allocator, "permalink", .{ .string = try config.absUrl(allocator, tax.url) });
+            try tax_page.map.put(allocator, "kind", .{ .string = "taxonomy" });
+            try tax_page.map.put(allocator, "lang", .{ .string = lang });
+            try tax_page.map.put(allocator, "taxonomy", .{ .string = tax.plural });
+            try tax_page.map.put(allocator, "content", .{ .safe_string = "" });
+            const tax_out = try std.fmt.allocPrint(allocator, "{s}/index.html", .{tax.url_path});
+            if (try self.registry.claim(tax_out, owner)) {
+                try self.jobs.append(allocator, .{
+                    .site = site,
+                    .output_path = tax_out,
+                    .template_name = try layouts.resolveTaxonomy(allocator, engine, tax.plural, lang),
+                    .kind = .{ .taxonomy = .{ .page = tax_page, .terms = try site.termsValue(allocator, tax) } },
+                });
+                try self.sitemap.append(allocator, .{ .url = tax.url, .lastmod = null });
+            }
+        }
+    }
+};
+
+fn searchBodyLimit(site: *const content.Site) usize {
+    const budget = std.math.mul(usize, site.config.search_max_kb, 1024) catch return std.math.maxInt(usize);
+    if (budget == 0 or site.regular_pages.len == 0) return std.math.maxInt(usize);
+    var total: usize = 0;
+    var metadata: usize = 0;
+    for (site.regular_pages) |pi| {
+        const p = &site.pages[pi];
+        total +|= p.plain_text.len;
+        metadata +|= p.title.len +| p.url.len +| p.description.len +| 120;
+        for (p.toc) |h| metadata +|= h.text.len +| 3;
+    }
+    if (total +| metadata <= budget) return std.math.maxInt(usize);
+    const for_bodies = if (budget > metadata) budget - metadata else 0;
+    return @max(240, for_bodies / site.regular_pages.len);
+}
+
+fn truncateText(text: []const u8, limit: usize) []const u8 {
+    if (text.len <= limit) return text;
+    var cut = limit;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+    const floor = cut - @min(cut, 40);
+    var word = cut;
+    while (word > floor and text[word] != ' ') : (word -= 1) {}
+    return std.mem.trimEnd(u8, text[0..if (word > floor) word else cut], " ");
+}
+
+const Emitter = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     out_dir: std.Io.Dir,
-    manifest: *incremental.Manifest,
-    valid_keys: *std.StringHashMap(void),
-    jobs: *std.ArrayList(RenderJob),
+    manifest: *const Manifest,
+    next: *Manifest,
     summary: *BuildSummary,
-    site_val: Value,
-    base_page_val: Value,
+    force: bool,
+
+    fn emit(self: *Emitter, path: []const u8, bytes: []const u8) !void {
+        const hash = std.hash.Wyhash.hash(0, bytes);
+        if (!self.force and self.manifest.isCurrent(self.io, self.out_dir, path, hash)) {
+            self.summary.unchanged += 1;
+        } else {
+            try fsutil.writeFileCreatingParents(self.out_dir, self.io, path, bytes);
+            self.summary.written += 1;
+        }
+        try self.next.entries.put(self.allocator, path, hash);
+    }
+};
+
+fn buildFeedItems(allocator: std.mem.Allocator, indices: []const usize, pages: []const content.Page) ![]outputs.FeedItem {
+    const sorted = try allocator.dupe(usize, indices);
+    const Ctx = struct { pages: []const content.Page };
+    sorting.sort(usize, sorted, Ctx{ .pages = pages }, struct {
+        fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
+            const da = ctx.pages[a].date;
+            const db = ctx.pages[b].date;
+            if (da != null and db != null) {
+                const order = da.?.compare(db.?);
+                if (order != .eq) return order == .gt;
+            } else if (da != null or db != null) {
+                return da != null;
+            }
+            return std.mem.order(u8, ctx.pages[a].source_path, ctx.pages[b].source_path) == .lt;
+        }
+    }.lessThan);
+
+    const count = @min(sorted.len, outputs.max_feed_items);
+    const items = try allocator.alloc(outputs.FeedItem, count);
+    for (sorted[0..count], items) |pi, *item| {
+        const p = &pages[pi];
+        item.* = .{
+            .title = p.title,
+            .url = p.url,
+            .description = if (p.description.len > 0) p.description else (p.summary_override orelse p.summary_html),
+            .content_html = p.html,
+            .date = p.date,
+        };
+    }
+    return items;
+}
+
+fn appendListJobs(
+    allocator: std.mem.Allocator,
+    site: *const content.Site,
+    registry: *OutputRegistry,
+    jobs: *std.ArrayList(Job),
+    owner: []const u8,
+    page_val: Value,
     template_name: []const u8,
-    url_prefix: []const u8, // "" for home, "blog" for blog, "tags/zig" for term
+    url_prefix: []const u8,
     page_indices: []const usize,
-    all_pages: []const content.Page,
-    paginate: usize,
-    dep_hash: u64,
 ) !void {
+    const paginate = site.config.paginate;
     const per_page: usize = if (paginate > 0) paginate else @max(page_indices.len, 1);
     const total_pages: usize = if (page_indices.len == 0) 1 else (page_indices.len + per_page - 1) / per_page;
 
@@ -580,449 +1044,77 @@ fn appendPaginatedJobs(
         const page_num = p_idx + 1;
         const start = p_idx * per_page;
         const end = @min(start + per_page, page_indices.len);
+        const out_path = try paginatedPath(allocator, url_prefix, page_num, "index.html");
+        if (!try registry.claim(out_path, owner)) continue;
 
-        var slice_val = Value.emptyList();
-        if (start < end) {
-            for (page_indices[start..end]) |pi| {
-                try slice_val.list.append(allocator, try all_pages[pi].toSummaryValue(allocator));
-            }
+        var list_page = page_val;
+        if (page_num > 1 and page_val == .map) {
+            var cloned = try page_val.map.clone(allocator);
+            const page_url = try site.urlFor(allocator, try paginatedPath(allocator, url_prefix, page_num, ""));
+            try cloned.put(allocator, "url", .{ .string = page_url });
+            try cloned.put(allocator, "permalink", .{ .string = try site.config.absUrl(allocator, page_url) });
+            list_page = .{ .map = cloned };
         }
 
-        const prev_url: ?[]const u8 = if (page_num > 1)
-            try paginatedUrl(allocator, url_prefix, page_num - 1)
-        else
-            null;
-        const next_url: ?[]const u8 = if (page_num < total_pages)
-            try paginatedUrl(allocator, url_prefix, page_num + 1)
-        else
-            null;
-
-        var pag = Value.emptyMap();
-        try pag.put(allocator, "pages", slice_val);
-        try pag.put(allocator, "page_number", .{ .int_val = @intCast(page_num) });
-        try pag.put(allocator, "total_pages", .{ .int_val = @intCast(total_pages) });
-        try pag.put(allocator, "total_items", .{ .int_val = @intCast(page_indices.len) });
-        try pag.put(allocator, "has_prev", .{ .bool_val = prev_url != null });
-        try pag.put(allocator, "has_next", .{ .bool_val = next_url != null });
-        if (prev_url) |pu| try pag.put(allocator, "prev", .{ .string = pu });
-        if (next_url) |nu| try pag.put(allocator, "next", .{ .string = nu });
-
-        var ctx = Value.emptyMap();
-        try ctx.put(allocator, "site", site_val);
-        try ctx.put(allocator, "page", base_page_val);
-        try ctx.put(allocator, "paginator", pag);
-        try ctx.put(allocator, "pages", slice_val);
-
-        const out_path = try paginatedOutPath(allocator, url_prefix, page_num);
-        const mkey = try std.fmt.allocPrint(allocator, "list:{s}:{d}", .{ url_prefix, page_num });
-        try valid_keys.put(mkey, {});
-
-        if (manifest.canSkip(io, out_dir, mkey, dep_hash, out_path)) {
-            summary.incremental_skipped += 1;
-            summary.pages_written += 1;
-        } else {
-            try jobs.append(allocator, .{
-                .manifest_key = mkey,
-                .output_path = out_path,
-                .template_name = template_name,
-                .context = ctx,
-                .dep_hash = dep_hash,
-            });
-        }
+        try jobs.append(allocator, .{
+            .site = site,
+            .output_path = out_path,
+            .template_name = template_name,
+            .kind = .{ .list = .{
+                .page = list_page,
+                .indices = page_indices[start..end],
+                .page_number = page_num,
+                .total_pages = total_pages,
+                .total_items = page_indices.len,
+                .prev = if (page_num > 1) try site.urlFor(allocator, try paginatedPath(allocator, url_prefix, page_num - 1, "")) else null,
+                .next = if (page_num < total_pages) try site.urlFor(allocator, try paginatedPath(allocator, url_prefix, page_num + 1, "")) else null,
+            } },
+        });
     }
 }
 
-fn paginatedUrl(allocator: std.mem.Allocator, prefix: []const u8, page_num: usize) ![]u8 {
-    if (page_num <= 1) {
-        if (prefix.len == 0) return allocator.dupe(u8, "/");
-        return std.fmt.allocPrint(allocator, "/{s}/", .{prefix});
-    }
-    if (prefix.len == 0) return std.fmt.allocPrint(allocator, "/page/{d}/", .{page_num});
-    return std.fmt.allocPrint(allocator, "/{s}/page/{d}/", .{ prefix, page_num });
+fn paginatedPath(allocator: std.mem.Allocator, prefix: []const u8, page_num: usize, leaf: []const u8) ![]u8 {
+    const sep: []const u8 = if (prefix.len > 0) "/" else "";
+    if (page_num <= 1) return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, sep, leaf });
+    return std.fmt.allocPrint(allocator, "{s}{s}page/{d}/{s}", .{ prefix, sep, page_num, leaf });
 }
 
-fn paginatedOutPath(allocator: std.mem.Allocator, prefix: []const u8, page_num: usize) ![]u8 {
-    if (page_num <= 1) {
-        if (prefix.len == 0) return allocator.dupe(u8, "index.html");
-        return std.fmt.allocPrint(allocator, "{s}/index.html", .{prefix});
-    }
-    if (prefix.len == 0) return std.fmt.allocPrint(allocator, "page/{d}/index.html", .{page_num});
-    return std.fmt.allocPrint(allocator, "{s}/page/{d}/index.html", .{ prefix, page_num });
-}
-
-fn renderMarkdownInnerCb(allocator: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
-    const r = try markdown.render(allocator, raw, .{});
-    return allocator.dupe(u8, r.html);
-}
-
-fn renderMarkdownParallel(
-    allocator: std.mem.Allocator,
-    site: *content.Site,
-    engine: *const template.Engine,
-    site_val: Value,
-    parallel: bool,
-    diagnostics: *Diagnostics,
-) !void {
-    if (site.pages.len == 0) return;
-
-    const WorkerCtx = struct {
-        pages: []content.Page,
-        engine: *const template.Engine,
-        site_val: Value,
-        raw_html: bool,
-        summary_length: usize,
-        next_idx: std.atomic.Value(usize),
-        results: []MarkdownOut,
-
-        const DiagCopy = struct {
-            is_err: bool,
-            code: []const u8,
-            path: []const u8,
-            line: ?usize,
-            column: ?usize,
-            message: []const u8,
-        };
-
-        const MarkdownOut = struct {
-            html: []const u8 = "",
-            summary_html: []const u8 = "",
-            plain_text: []const u8 = "",
-            toc: []const markdown.TocEntry = &.{},
-            word_count: usize = 0,
-            reading_time: usize = 0,
-            diags: []const DiagCopy = &.{},
-            failed: bool = false,
-        };
-
-        fn worker(self: *@This()) void {
-            const smp = std.heap.smp_allocator;
-            while (true) {
-                const idx = self.next_idx.fetchAdd(1, .monotonic);
-                if (idx >= self.pages.len) break;
-
-                var task_arena = std.heap.ArenaAllocator.init(smp);
-                defer task_arena.deinit();
-                const ta = task_arena.allocator();
-
-                const page = &self.pages[idx];
-                var local_diag = Diagnostics.init(ta);
-
-                var base_ctx = Value.emptyMap();
-                base_ctx.map.put(ta, "site", self.site_val) catch {
-                    self.results[idx].failed = true;
-                    continue;
-                };
-                const p_summary = page.toSummaryValue(ta) catch {
-                    self.results[idx].failed = true;
-                    continue;
-                };
-                base_ctx.map.put(ta, "page", p_summary) catch {
-                    self.results[idx].failed = true;
-                    continue;
-                };
-
-                const expanded = shortcode.expandShortcodes(ta, page.raw_body, .{
-                    .engine = self.engine,
-                    .base_context = base_ctx,
-                    .source_path = page.source_path,
-                    .diagnostics = &local_diag,
-                    .render_markdown_fn = renderMarkdownInnerCb,
-                }) catch |err| blk: {
-                    local_diag.err("shortcode-expand", page.source_path, null, @errorName(err)) catch {};
-                    self.results[idx].failed = true;
-                    break :blk page.raw_body;
-                };
-
-                const md_res = markdown.render(ta, expanded, .{
-                    .raw_html = self.raw_html,
-                    .summary_length = self.summary_length,
-                    .highlight_code = true,
-                }) catch |err| {
-                    local_diag.err("markdown-render", page.source_path, null, @errorName(err)) catch {};
-                    self.results[idx].failed = true;
-                    self.results[idx].diags = copyDiags(smp, &local_diag);
-                    continue;
-                };
-
-                const toc_copy = smp.alloc(markdown.TocEntry, md_res.toc.len) catch {
-                    self.results[idx].failed = true;
-                    continue;
-                };
-                for (md_res.toc, 0..) |t, ti| {
-                    toc_copy[ti] = .{
-                        .level = t.level,
-                        .id = smp.dupe(u8, t.id) catch "",
-                        .text = smp.dupe(u8, t.text) catch "",
-                    };
-                }
-                self.results[idx] = .{
-                    .html = smp.dupe(u8, md_res.html) catch "",
-                    .summary_html = smp.dupe(u8, md_res.summary_html) catch "",
-                    .plain_text = smp.dupe(u8, md_res.plain_text) catch "",
-                    .toc = toc_copy,
-                    .word_count = md_res.word_count,
-                    .reading_time = md_res.reading_time_minutes,
-                    .diags = copyDiags(smp, &local_diag),
-                    .failed = self.results[idx].failed or local_diag.hasErrors(),
-                };
-            }
-        }
-
-        fn copyDiags(smp: std.mem.Allocator, diag: *const Diagnostics) []const DiagCopy {
-            if (diag.items.items.len == 0) return &.{};
-            const out = smp.alloc(DiagCopy, diag.items.items.len) catch return &.{};
-            for (diag.items.items, 0..) |d, i| {
-                out[i] = .{
-                    .is_err = d.severity == .err,
-                    .code = smp.dupe(u8, d.code) catch "",
-                    .path = smp.dupe(u8, d.path) catch "",
-                    .line = d.line,
-                    .column = d.column,
-                    .message = smp.dupe(u8, d.message) catch "",
-                };
-            }
-            return out;
-        }
-    };
-
-    const results = try allocator.alloc(WorkerCtx.MarkdownOut, site.pages.len);
-    for (results) |*r| r.* = .{};
-
-    var ctx = WorkerCtx{
-        .pages = site.pages,
-        .engine = engine,
-        .site_val = site_val,
-        .raw_html = site.config.raw_html,
-        .summary_length = site.config.summary_length,
-        .next_idx = std.atomic.Value(usize).init(0),
-        .results = results,
-    };
-
-    const thread_count = computeThreadCount(site.pages.len, parallel);
-    if (thread_count <= 1) {
-        ctx.worker();
-    } else {
-        var threads: [32]std.Thread = undefined;
-        const spawned_count = @min(thread_count - 1, threads.len);
-        var actual_spawned: usize = 0;
-        for (0..spawned_count) |t| {
-            threads[t] = std.Thread.spawn(.{}, WorkerCtx.worker, .{&ctx}) catch break;
-            actual_spawned += 1;
-        }
-        ctx.worker();
-        for (0..actual_spawned) |t| threads[t].join();
-    }
-
-    // Merge worker diagnostics and copy results into build allocator
-    const smp = std.heap.smp_allocator;
-    for (site.pages, 0..) |*page, idx| {
-        const r = results[idx];
-        for (r.diags) |d| {
-            if (d.is_err) {
-                try diagnostics.errAt(d.code, d.path, d.line, d.column, d.message);
-            } else {
-                try diagnostics.warn(d.code, d.path, d.line, d.message);
-            }
-            if (d.code.len > 0) smp.free(d.code);
-            if (d.path.len > 0) smp.free(d.path);
-            if (d.message.len > 0) smp.free(d.message);
-        }
-        if (r.diags.len > 0) smp.free(r.diags);
-        if (r.failed and !diagnostics.hasErrors()) {
-            try diagnostics.err("markdown-render", page.source_path, null, "Failed to render page markdown");
-        }
-
-        page.html = try allocator.dupe(u8, r.html);
-        page.summary_html = try allocator.dupe(u8, r.summary_html);
-        page.plain_text = try allocator.dupe(u8, r.plain_text);
-        const toc_owned = try allocator.alloc(markdown.TocEntry, r.toc.len);
-        for (r.toc, 0..) |t, ti| {
-            toc_owned[ti] = .{
-                .level = t.level,
-                .id = try allocator.dupe(u8, t.id),
-                .text = try allocator.dupe(u8, t.text),
-            };
-            if (t.id.len > 0) smp.free(t.id);
-            if (t.text.len > 0) smp.free(t.text);
-        }
-        if (r.toc.len > 0) smp.free(r.toc);
-        if (r.html.len > 0) smp.free(r.html);
-        if (r.summary_html.len > 0) smp.free(r.summary_html);
-        if (r.plain_text.len > 0) smp.free(r.plain_text);
-        page.toc = toc_owned;
-        page.word_count = r.word_count;
-        page.reading_time = r.reading_time;
-    }
-}
-
-fn executeRenderJobsParallel(
-    engine: *const template.Engine,
-    jobs: []RenderJob,
-    minify: bool,
-    parallel: bool,
-) !void {
-    if (jobs.len == 0) return;
-
-    const WorkerCtx = struct {
-        engine: *const template.Engine,
-        jobs: []RenderJob,
-        minify: bool,
-        next_idx: std.atomic.Value(usize),
-
-        fn worker(self: *@This()) void {
-            const smp = std.heap.smp_allocator;
-            while (true) {
-                const idx = self.next_idx.fetchAdd(1, .monotonic);
-                if (idx >= self.jobs.len) break;
-
-                var task_arena = std.heap.ArenaAllocator.init(smp);
-                defer task_arena.deinit();
-                const ta = task_arena.allocator();
-
-                const job = &self.jobs[idx];
-                var err_info: template.ErrorInfo = .{};
-                const raw_html = self.engine.render(ta, job.template_name, job.context, &err_info) catch {
-                    job.failed = true;
-                    job.err_info = err_info;
-                    continue;
-                };
-
-                const final_html = if (self.minify)
-                    outputs.minifyHtml(ta, raw_html) catch raw_html
-                else
-                    raw_html;
-
-                job.rendered_html = smp.dupe(u8, final_html) catch {
-                    job.failed = true;
-                    continue;
-                };
-            }
-        }
-    };
-
-    var ctx = WorkerCtx{
-        .engine = engine,
-        .jobs = jobs,
-        .minify = minify,
-        .next_idx = std.atomic.Value(usize).init(0),
-    };
-
-    const thread_count = computeThreadCount(jobs.len, parallel);
-    if (thread_count <= 1) {
-        ctx.worker();
-    } else {
-        var threads: [32]std.Thread = undefined;
-        const spawned_count = @min(thread_count - 1, threads.len);
-        var actual_spawned: usize = 0;
-        for (0..spawned_count) |t| {
-            threads[t] = std.Thread.spawn(.{}, WorkerCtx.worker, .{&ctx}) catch break;
-            actual_spawned += 1;
-        }
-        ctx.worker();
-        for (0..actual_spawned) |t| threads[t].join();
-    }
-}
-
-fn computeThreadCount(job_count: usize, parallel: bool) usize {
-    if (!parallel or job_count < 4) return 1;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    return @min(@min(cpus, 16), job_count);
-}
-
-fn computeSiteInputHash(options: *const BuildOptions, templates_hash: u64, site: *const content.Site) u64 {
+fn computeInputHash(options: *const BuildOptions, templates_hash: u64, sites: []const content.Site) u64 {
     var hasher = std.hash.Wyhash.init(0);
-    hasher.update("cairn-site-v2");
+    hasher.update("cairn-inputs " ++ version);
     hashU64(&hasher, options.config.config_hash);
     hashU64(&hasher, templates_hash);
-    hashU64(&hasher, site.data_hash);
-    hashU64(&hasher, site.structure_hash);
     hasher.update(options.config.base_url);
     hasher.update(&.{
-        if (options.minify) 1 else 0,
-        if (options.build_drafts) 1 else 0,
-        if (options.build_future) 1 else 0,
+        0,
+        @intFromBool(options.minify),
+        @intFromBool(options.build_drafts),
+        @intFromBool(options.build_future),
     });
-    hashU64(&hasher, site.pages.len);
-    for (site.pages) |p| {
-        hasher.update(p.source_path);
-        hasher.update(&.{0});
-        hashU64(&hasher, p.content_hash);
-        for (p.bundle_assets) |ba| {
-            hasher.update(ba.dest_path);
-            hashU64(&hasher, ba.hash);
+    for (sites) |*site| {
+        hasher.update(site.lang.code);
+        hashU64(&hasher, site.data_hash);
+        hashU64(&hasher, site.pages.len);
+        for (site.pages) |*p| {
+            hasher.update(p.source_path);
+            hasher.update(&.{0});
+            hashU64(&hasher, p.content_hash);
+        }
+        hashU64(&hasher, site.assets.len);
+        for (site.assets) |asset| {
+            hasher.update(asset.dest_path);
+            hasher.update(&.{0});
+            hashU64(&hasher, asset.hash);
+        }
+        hashU64(&hasher, site.static_files.len);
+        for (site.static_files) |sf| {
+            hasher.update(sf.abs_root);
+            hasher.update(&.{0});
+            hasher.update(sf.rel_path);
+            hasher.update(&.{0});
+            hashU64(&hasher, sf.hash);
         }
     }
-    for (site.static_files) |sf| {
-        hasher.update(sf.rel_path);
-        hasher.update(&.{0});
-        hashU64(&hasher, sf.hash);
-    }
-    return hasher.final();
-}
-
-fn canSkipWholeSite(io: std.Io, out_dir: std.Io.Dir, manifest: *const incremental.Manifest, site_input_hash: u64, config: *const Config) bool {
-    if (!manifest.canSkip(io, out_dir, "site:global", site_input_hash, "index.html")) return false;
-    if (!fsutil.pathExists(out_dir, io, "404.html")) return false;
-    if (config.enable_rss and !fsutil.pathExists(out_dir, io, "rss.xml")) return false;
-    if (config.enable_sitemap and !fsutil.pathExists(out_dir, io, "sitemap.xml")) return false;
-    if (config.enable_robots and !fsutil.pathExists(out_dir, io, "robots.txt")) return false;
-    if (config.enable_search and !fsutil.pathExists(out_dir, io, "search-index.json")) return false;
-    return true;
-}
-
-fn countExpectedPages(site: *const content.Site) usize {
-    const paginate = site.config.paginate;
-    var count: usize = site.regular_pages.len;
-    count += pageSliceCount(site.regular_pages.len, paginate); // home
-    var sec_it = site.sections.iterator();
-    while (sec_it.next()) |e| {
-        count += pageSliceCount(e.value_ptr.pages.items.len, paginate);
-    }
-    var tax_it = site.taxonomies.iterator();
-    while (tax_it.next()) |te| {
-        count += 1; // taxonomy overview
-        var term_it = te.value_ptr.terms.iterator();
-        while (term_it.next()) |t| {
-            count += pageSliceCount(t.value_ptr.pages.items.len, paginate);
-        }
-    }
-    count += 1; // 404.html
-    if (site.config.enable_search) count += 1; // search/index.html
-    return count;
-}
-
-fn pageSliceCount(items: usize, paginate: usize) usize {
-    if (paginate == 0 or items == 0) return 1;
-    return (items + paginate - 1) / paginate;
-}
-
-fn computeGlobalHash(
-    config: *const Config,
-    templates_hash: u64,
-    data_hash: u64,
-    structure_hash: u64,
-    asset_reg: *const AssetRegistry,
-    minify: bool,
-) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update("cairn-v1");
-    hashU64(&hasher, config.config_hash);
-    hashU64(&hasher, templates_hash);
-    hashU64(&hasher, data_hash);
-    hashU64(&hasher, structure_hash);
-    hasher.update(config.base_url);
-    hasher.update(&.{if (minify) 1 else 0});
-    var it = asset_reg.entries.iterator();
-    while (it.next()) |e| {
-        hasher.update(e.key_ptr.*);
-        hashU64(&hasher, e.value_ptr.hash);
-    }
-    return hasher.final();
-}
-
-fn mixHash(a: u64, b: u64) u64 {
-    var hasher = std.hash.Wyhash.init(a);
-    hashU64(&hasher, b);
     return hasher.final();
 }
 
@@ -1032,19 +1124,74 @@ fn hashU64(hasher: *std.hash.Wyhash, v: u64) void {
     hasher.update(&buf);
 }
 
-test "end-to-end build: sections, bundles, taxonomies, data, shortcodes, pagination, aliases, RSS, sitemap, search, incremental invalidation" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = std.testing.io;
+const TestSite = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: std.testing.TmpDir,
+    root: []const u8,
+    out_path: []const u8,
 
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
+    fn init() !TestSite {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer arena.deinit();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        const root = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        return .{
+            .arena = arena,
+            .tmp = tmp,
+            .root = root,
+            .out_path = try std.fs.path.join(arena.allocator(), &.{ root, "public" }),
+        };
+    }
 
-    // cairn.toml
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "cairn.toml",
-        .data =
+    fn deinit(self: *TestSite) void {
+        self.tmp.cleanup();
+        self.arena.deinit();
+    }
+
+    fn write(self: *TestSite, sub_path: []const u8, data: []const u8) !void {
+        try fsutil.writeFileCreatingParents(self.tmp.dir, std.testing.io, sub_path, data);
+    }
+
+    fn build(self: *TestSite, diag: *Diagnostics, overrides: struct { minify: bool = false, base_url: ?[]const u8 = null, parallel: bool = true }) !BuildSummary {
+        const a = self.arena.allocator();
+        var cfg = try Config.load(a, std.testing.io, self.root, diag);
+        if (overrides.base_url) |bu| cfg.setBaseUrl(bu);
+        return buildSite(a, std.testing.io, .{
+            .site_root = self.root,
+            .out_dir = self.out_path,
+            .config = cfg,
+            .minify = overrides.minify,
+            .parallel = overrides.parallel,
+        }, diag);
+    }
+
+    fn read(self: *TestSite, sub_path: []const u8) ![]u8 {
+        const a = self.arena.allocator();
+        var out_dir = try fsutil.openDirPath(std.testing.io, self.out_path, .{});
+        defer out_dir.close(std.testing.io);
+        return fsutil.readFileAlloc(out_dir, std.testing.io, sub_path, a, 16 * 1024 * 1024);
+    }
+
+    fn exists(self: *TestSite, sub_path: []const u8) bool {
+        var out_dir = fsutil.openDirPath(std.testing.io, self.out_path, .{}) catch return false;
+        defer out_dir.close(std.testing.io);
+        return fsutil.pathExists(out_dir, std.testing.io, sub_path);
+    }
+};
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) == null) {
+        std.debug.print("\nexpected to find:\n  {s}\nin:\n{s}\n", .{ needle, haystack });
+        return error.TestExpectedContains;
+    }
+}
+
+test "end-to-end build: sections, bundles, taxonomies, data, shortcodes, pagination, aliases, RSS, sitemap, search" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    try t.write("cairn.toml",
         \\title = "Cairn Test Site"
         \\base_url = "https://example.com"
         \\paginate = 1
@@ -1057,35 +1204,12 @@ test "end-to-end build: sections, bundles, taxonomies, data, shortcodes, paginat
         \\[params]
         \\tagline = "Fast & Clean"
         \\
-    });
-
-    // data/team.toml
-    try tmp.dir.createDirPath(io, "data");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "data/team.toml",
-        .data = "lead = \"Ada Lovelace\"\n",
-    });
-
-    // theme fallback layout + site override
-    try tmp.dir.createDirPath(io, "themes/base/layouts/partials");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "themes/base/layouts/partials/footer.html",
-        .data = "<footer>Theme Footer: {{ site.data.team.lead }}</footer>",
-    });
-
-    // content/
-    try tmp.dir.createDirPath(io, "content/blog/first-post");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "content/_index.md",
-        .data = "---\ntitle: Welcome Home\n---\nHello from Cairn.\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "content/blog/_index.md",
-        .data = "---\ntitle: Engineering Blog\n---\nStories and releases.\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "content/blog/first-post/index.md",
-        .data =
+    );
+    try t.write("data/team.toml", "lead = \"Ada Lovelace\"\n");
+    try t.write("themes/base/layouts/partials/footer.html", "<footer>Theme Footer: {{ site.data.team.lead }}</footer>");
+    try t.write("content/_index.md", "---\ntitle: Welcome Home\n---\nHello from Cairn.\n");
+    try t.write("content/blog/_index.md", "---\ntitle: Engineering Blog\n---\nStories and releases.\n");
+    try t.write("content/blog/first-post/index.md",
         \\+++
         \\title = "First Post"
         \\date = 2026-01-15
@@ -1101,16 +1225,12 @@ test "end-to-end build: sections, bundles, taxonomies, data, shortcodes, paginat
         \\
         \\{{< figure src="diagram.svg" caption="System diagram" >}}
         \\
-        \\Full body needle: quantum-cairn-token.
+        \\Full body needle: quantum-cairn-token. See [the second post](../second-post.md#top)
+        \\and ![the diagram](diagram.svg).
         \\
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "content/blog/first-post/diagram.svg",
-        .data = "<svg></svg>",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "content/blog/second-post.md",
-        .data =
+    );
+    try t.write("content/blog/first-post/diagram.svg", "<svg></svg>");
+    try t.write("content/blog/second-post.md",
         \\---
         \\title: Second Post
         \\date: 2026-02-20
@@ -1118,142 +1238,347 @@ test "end-to-end build: sections, bundles, taxonomies, data, shortcodes, paginat
         \\---
         \\Second body text.
         \\
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "content/blog/draft-post.md",
-        .data =
-        \\---
-        \\title: Secret Draft
-        \\draft: true
-        \\---
-        \\Should be excluded by default.
-        \\
-    });
-
-    const site_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    const out_dir_path = try std.fs.path.join(a, &.{ site_root, "public" });
+    );
+    try t.write("content/blog/draft-post.md", "---\ntitle: Secret Draft\ndraft: true\n---\nShould be excluded by default.\n");
 
     var diag1 = Diagnostics.init(a);
-    const cfg = try Config.load(a, io, site_root, &diag1);
-    const s1 = try buildSite(a, io, .{
-        .site_root = site_root,
-        .out_dir = out_dir_path,
-        .config = cfg,
-    }, &diag1);
+    const s1 = try t.build(&diag1, .{});
     try std.testing.expect(!diag1.hasErrors());
-    try std.testing.expect(s1.pages_written >= 8);
-    try std.testing.expectEqual(@as(usize, 1), s1.bundle_assets_copied);
-    try std.testing.expectEqual(@as(usize, 1), s1.aliases_written);
+    try std.testing.expect(s1.pages >= 8);
+    try std.testing.expectEqual(@as(usize, 1), s1.static_files);
+    try std.testing.expectEqual(@as(usize, 1), s1.aliases);
+    try std.testing.expect(!s1.up_to_date);
 
-    var out_dir = try fsutil.openDirPath(io, out_dir_path, .{});
-    defer out_dir.close(io);
+    const post1 = try t.read("blog/first-post/index.html");
+    try expectContains(post1, "Theme Footer: Ada Lovelace");
+    try expectContains(post1, "<figcaption>System diagram</figcaption>");
+    try expectContains(post1, "id=\"architecture\"");
+    try expectContains(post1, "/css/style.");
+    try expectContains(post1, "<a href=\"/blog/second-post/#top\">the second post</a>");
+    try expectContains(post1, "<img src=\"/blog/first-post/diagram.svg\"");
 
-    // Check rendered single page (shortcodes, theme footer with data file, fingerprinted CSS, TOC)
-    const post1 = try fsutil.readFileAlloc(out_dir, io, "blog/first-post/index.html", a, 1024 * 1024);
-    try std.testing.expect(std.mem.indexOf(u8, post1, "Theme Footer: Ada Lovelace") != null);
-    try std.testing.expect(std.mem.indexOf(u8, post1, "<figcaption>System diagram</figcaption>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, post1, "id=\"architecture\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, post1, "/css/style.") != null);
+    try std.testing.expect(!t.exists("css/style.css"));
+    try std.testing.expect(t.exists("blog/first-post/diagram.svg"));
+    try std.testing.expect(!t.exists("blog/draft-post/index.html"));
+    try std.testing.expect(t.exists("page/2/index.html"));
+    try expectContains(try t.read("page/2/index.html"), "rel=\"canonical\" href=\"https://example.com/page/2/\"");
+    try std.testing.expect(t.exists("blog/page/2/index.html"));
+    try std.testing.expect(t.exists("series/launch/index.html"));
+    try std.testing.expect(t.exists("tags/index.html"));
 
-    // Colocated bundle asset copied alongside index.html
-    try out_dir.access(io, "blog/first-post/diagram.svg", .{ .read = true });
+    try expectContains(try t.read("old-first/index.html"), "url=/blog/first-post/");
 
-    // Draft excluded by default
-    try std.testing.expect(!fsutil.pathExists(out_dir, io, "blog/draft-post/index.html"));
+    const rss = try t.read("rss.xml");
+    try expectContains(rss, "<title>First Post</title>");
+    try std.testing.expect(std.mem.indexOf(u8, rss, "Second Post").? < std.mem.indexOf(u8, rss, "First Post").?);
+    try std.testing.expect(t.exists("blog/rss.xml"));
+    try expectContains(try t.read("sitemap.xml"), "<loc>https://example.com/tags/</loc>");
+    try std.testing.expect(t.exists("robots.txt"));
+    try expectContains(try t.read("search-index.json"), "quantum-cairn-token");
 
-    // Pagination page 2 generated (paginate = 1, 2 posts)
-    try out_dir.access(io, "page/2/index.html", .{ .read = true });
-    try out_dir.access(io, "blog/page/2/index.html", .{ .read = true });
-
-    // Custom taxonomy generated
-    try out_dir.access(io, "series/launch/index.html", .{ .read = true });
-
-    // Alias redirect generated
-    const alias_html = try fsutil.readFileAlloc(out_dir, io, "old-first/index.html", a, 64 * 1024);
-    try std.testing.expect(std.mem.indexOf(u8, alias_html, "url=/blog/first-post/") != null);
-
-    // RSS (site + section), sitemap, robots, full-text search index (full body!)
-    const rss = try fsutil.readFileAlloc(out_dir, io, "rss.xml", a, 256 * 1024);
-    try std.testing.expect(std.mem.indexOf(u8, rss, "<title>First Post</title>") != null);
-    try out_dir.access(io, "blog/rss.xml", .{ .read = true });
-    try out_dir.access(io, "sitemap.xml", .{ .read = true });
-    try out_dir.access(io, "robots.txt", .{ .read = true });
-    const search_idx = try fsutil.readFileAlloc(out_dir, io, "search-index.json", a, 1024 * 1024);
-    try std.testing.expect(std.mem.indexOf(u8, search_idx, "quantum-cairn-token") != null);
-
-    // Incremental build skips unchanged pages
     var diag2 = Diagnostics.init(a);
-    const s2 = try buildSite(a, io, .{
-        .site_root = site_root,
-        .out_dir = out_dir_path,
-        .config = cfg,
-    }, &diag2);
-    try std.testing.expect(s2.incremental_skipped >= 8);
+    const s2 = try t.build(&diag2, .{});
+    try std.testing.expect(s2.up_to_date);
+    try std.testing.expectEqual(@as(usize, 0), s2.written);
 
-    // Site layout overrides theme layout AND invalidates incremental cache!
-    try tmp.dir.createDirPath(io, "layouts/partials");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "layouts/partials/footer.html",
-        .data = "<footer>Site Override Footer</footer>",
-    });
+    try t.write("layouts/partials/footer.html", "<footer>Site Override Footer</footer>");
     var diag3 = Diagnostics.init(a);
-    const s3 = try buildSite(a, io, .{
-        .site_root = site_root,
-        .out_dir = out_dir_path,
-        .config = cfg,
-    }, &diag3);
-    try std.testing.expectEqual(@as(usize, 0), s3.incremental_skipped);
-    const post1_updated = try fsutil.readFileAlloc(out_dir, io, "blog/first-post/index.html", a, 1024 * 1024);
-    try std.testing.expect(std.mem.indexOf(u8, post1_updated, "Site Override Footer") != null);
+    const s3 = try t.build(&diag3, .{});
+    try std.testing.expect(s3.written >= s1.pages);
+    try expectContains(try t.read("blog/first-post/index.html"), "Site Override Footer");
 }
 
-test "broken template returns BuildFailed and unknown shortcode emits warning in parallel mode" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = std.testing.io;
+test "editing one page updates every page that shows it, and only those" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
 
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
+    try t.write("cairn.toml", "title = \"T\"\nbase_url = \"https://example.com\"\n");
+    try t.write("layouts/partials/footer.html", "<footer>{% for p in site.pages %}[{{ p.title }}:{{ p.word_count }}:{{ p.summary }}]{% endfor %}</footer>");
+    try t.write("content/blog/alpha.md", "---\ntitle: Alpha\ndate: 2026-01-01\ntags: [one]\n---\nAlpha summary original.\n");
+    try t.write("content/blog/beta.md", "---\ntitle: Beta\ndate: 2026-01-02\n---\nBeta body.\n");
+    try t.write("content/about.md", "---\ntitle: About\n---\nAbout body.\n");
 
-    try tmp.dir.createDirPath(io, "content/blog");
-    // 4 pages so parallel worker pool spawns threads
-    for (0..4) |idx| {
+    var d1 = Diagnostics.init(a);
+    _ = try t.build(&d1, .{});
+    try expectContains(try t.read("index.html"), "Alpha summary original.");
+    try expectContains(try t.read("about/index.html"), "[Alpha:3:<p>Alpha summary original.</p>]");
+
+    try t.write("content/blog/alpha.md", "---\ntitle: Alpha\ndate: 2026-01-01\ntags: [two]\n---\nAlpha summary EDITED.\n");
+    var d2 = Diagnostics.init(a);
+    const s2 = try t.build(&d2, .{});
+
+    try expectContains(try t.read("index.html"), "Alpha summary EDITED.");
+    try expectContains(try t.read("blog/index.html"), "Alpha summary EDITED.");
+    try expectContains(try t.read("rss.xml"), "Alpha summary EDITED.");
+    try std.testing.expect(!t.exists("tags/one/index.html"));
+    try std.testing.expect(!t.exists("tags/one"));
+    try std.testing.expect(t.exists("tags/two/index.html"));
+    try std.testing.expect(s2.removed >= 1);
+    try std.testing.expect(s2.unchanged >= 2);
+    try std.testing.expect(s2.written < s2.written + s2.unchanged);
+
+    try t.tmp.dir.deleteFile(std.testing.io, "content/about.md");
+    try t.write("content/about/index.md", "---\ntitle: About\n---\nAbout body.\n");
+    var d3 = Diagnostics.init(a);
+    _ = try t.build(&d3, .{});
+    try std.testing.expect(t.exists("about/index.html"));
+}
+
+test "conflicting outputs and unsafe paths are reported instead of silently overwritten" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    try t.write("content/blog/hello.md", "---\ntitle: File\n---\nA\n");
+    try t.write("content/blog/hello/index.md", "---\ntitle: Bundle\n---\nB\n");
+    var d1 = Diagnostics.init(a);
+    try std.testing.expectError(error.BuildFailed, t.build(&d1, .{}));
+    try expectContains(try d1.format(a), "output-conflict");
+
+    try t.tmp.dir.deleteFile(std.testing.io, "content/blog/hello.md");
+    try t.write("content/blog/escape.md", "---\ntitle: Escape\nurl: ../../outside/\naliases: [\"../../../also-outside\"]\n---\nC\n");
+    var d2 = Diagnostics.init(a);
+    _ = try t.build(&d2, .{});
+    try std.testing.expectEqual(@as(usize, 2), d2.warningCount());
+    try std.testing.expect(t.exists("blog/escape/index.html"));
+    try std.testing.expect(!fsutil.pathExists(t.tmp.dir, std.testing.io, "outside"));
+
+    var d3 = Diagnostics.init(a);
+    const cfg = try Config.defaults(a);
+    try std.testing.expectError(error.BuildFailed, buildSite(a, std.testing.io, .{ .site_root = t.root, .out_dir = t.root, .config = cfg }, &d3));
+}
+
+test "sub-path deployments prefix every generated URL" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    try t.write("cairn.toml", "title = \"Docs\"\nbase_url = \"https://user.github.io/project/\"\n");
+    try t.write("content/guide/intro.md", "---\ntitle: Intro\ntags: [start]\n---\nSee [setup](setup.md) and [home](/).\n");
+    try t.write("content/guide/setup.md", "---\ntitle: Setup\n---\nBody.\n");
+
+    var d = Diagnostics.init(a);
+    _ = try t.build(&d, .{ .minify = true });
+    try std.testing.expect(!d.hasErrors());
+
+    const intro = try t.read("guide/intro/index.html");
+    try expectContains(intro, "href=\"/project/guide/setup/\"");
+    try expectContains(intro, "<a href=\"/project/\">home</a>");
+    try expectContains(intro, "href=\"/project/css/style.");
+    try expectContains(intro, "rel=\"canonical\" href=\"https://user.github.io/project/guide/intro/\"");
+    try expectContains(intro, "href=\"/project/tags/start/\"");
+    try std.testing.expect(t.exists("guide/setup/index.html"));
+    try expectContains(try t.read("sitemap.xml"), "<loc>https://user.github.io/project/guide/intro/</loc>");
+    try expectContains(intro, "See <a href=\"/project/guide/setup/\">setup</a> and <a");
+}
+
+test "broken templates, broken links and unknown shortcodes are diagnosed" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    for (0..8) |idx| {
         const sub = try std.fmt.allocPrint(a, "content/blog/p-{d}.md", .{idx});
         const body = if (idx == 0)
-            "---\ntitle: P0\n---\n{{< does_not_exist >}}\n"
+            "---\ntitle: P0\n---\n{{< does_not_exist >}}\n\n[gone](missing.md)\n"
         else
             "---\ntitle: Post\n---\nHello.\n";
-        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = body });
+        try t.write(sub, body);
     }
 
-    const site_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    const out_dir_path = try std.fs.path.join(a, &.{ site_root, "public" });
-    const cfg = try Config.defaults(a);
-
     var diag_warn = Diagnostics.init(a);
-    const s = try buildSite(a, io, .{
-        .site_root = site_root,
-        .out_dir = out_dir_path,
-        .config = cfg,
-        .parallel = true,
-    }, &diag_warn);
-    try std.testing.expect(s.warnings >= 1);
+    const s = try t.build(&diag_warn, .{});
+    try std.testing.expectEqual(@as(usize, 2), s.warnings);
+    const report = try diag_warn.format(a);
+    try expectContains(report, "unknown-shortcode");
+    try expectContains(report, "broken-link");
 
-    // Now introduce a broken template filter and verify buildSite returns error.BuildFailed
-    try tmp.dir.createDirPath(io, "layouts");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "layouts/single.html",
-        .data = "<h1>{{ page.title | nonexistent_filter }}</h1>",
-    });
-
+    try t.write("layouts/single.html", "<h1>{{ page.title | nonexistent_filter }}</h1>");
     var diag_err = Diagnostics.init(a);
-    const res = buildSite(a, io, .{
-        .site_root = site_root,
-        .out_dir = out_dir_path,
-        .config = cfg,
-        .parallel = true,
-    }, &diag_err);
-    try std.testing.expectError(error.BuildFailed, res);
-    try std.testing.expect(diag_err.hasErrors());
+    try std.testing.expectError(error.BuildFailed, t.build(&diag_err, .{}));
+    try expectContains(try diag_err.format(a), "layouts/single.html:1");
+
+    try t.write("layouts/single.html", "<h1>{{ page.title }}</h1>");
+    var diag_ok = Diagnostics.init(a);
+    _ = try t.build(&diag_ok, .{ .parallel = false });
+    try expectContains(try t.read("blog/p-1/index.html"), "<h1>Post</h1>");
+}
+
+test "search bodies are trimmed at word and UTF-8 boundaries" {
+    try std.testing.expectEqualStrings("short", truncateText("short", 100));
+    try std.testing.expectEqualStrings("alpha beta", truncateText("alpha beta gamma delta", 13));
+    const cut = truncateText("ééééééééé", 5);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+    try std.testing.expect(cut.len <= 5);
+}
+
+test "multilingual: per-language trees, translations, i18n strings, shared resources" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    try t.write("cairn.toml",
+        \\title = "Site"
+        \\base_url = "https://example.com"
+        \\default_language = "en"
+        \\[languages.en]
+        \\name = "English"
+        \\[languages.fr]
+        \\name = "Français"
+        \\title = "Le Site"
+        \\
+    );
+    try t.write("i18n/en.toml", "home = \"Home\"\nread = \"Read more\"\n");
+    try t.write("i18n/fr.toml", "home = \"Accueil\"\n");
+    try t.write("layouts/partials/footer.html", "<footer>{{ t(\"read\") }}|{{ t(\"missing\", \"fallback\") }}|{{ site.language }}</footer>");
+    try t.write("content/_index.md", "---\ntitle: Welcome\n---\nHello.\n");
+    try t.write("content/_index.fr.md", "---\ntitle: Bienvenue\n---\nBonjour.\n");
+    try t.write("content/blog/post/index.md", "---\ntitle: Post\ntags: [news]\n---\nSee [other](../other.md) ![pic](pic.png)\n");
+    try t.write("content/blog/post/index.fr.md", "---\ntitle: Article\ntags: [actus]\n---\nVoir [autre](../other.md) ![image](pic.png)\n");
+    try t.write("content/blog/post/pic.png", "PNG");
+    try t.write("content/blog/other.md", "---\ntitle: Other\n---\nEnglish only? No.\n");
+    try t.write("content/blog/other.fr.md", "---\ntitle: Autre\n---\nFrançais.\n");
+    try t.write("content/blog/english-only.md", "---\ntitle: English Only\n---\nNo translation.\n");
+
+    var d = Diagnostics.init(a);
+    _ = try t.build(&d, .{});
+    try std.testing.expectEqualStrings("", try d.format(a));
+
+    const en = try t.read("blog/post/index.html");
+    const fr = try t.read("fr/blog/post/index.html");
+    try expectContains(en, "<html lang=\"en\">");
+    try expectContains(fr, "<html lang=\"fr\">");
+    try expectContains(fr, "<title>Article · Le Site</title>");
+    try expectContains(en, "<link rel=\"alternate\" hreflang=\"fr\" href=\"https://example.com/fr/blog/post/\">");
+    try expectContains(en, "<a class=\"lang\" href=\"/fr/blog/post/\" hreflang=\"fr\">Français</a>");
+    try expectContains(fr, "<a class=\"lang\" href=\"/blog/post/\" hreflang=\"en\">English</a>");
+    try expectContains(en, "<a href=\"/blog/other/\">other</a>");
+    try expectContains(fr, "<a href=\"/fr/blog/other/\">autre</a>");
+    try expectContains(fr, "<img src=\"/blog/post/pic.png\"");
+    try std.testing.expect(t.exists("blog/post/pic.png"));
+    try std.testing.expect(!t.exists("fr/blog/post/pic.png"));
+    try expectContains(en, "<footer>Read more|fallback|en</footer>");
+    try expectContains(fr, "<footer>Read more|fallback|fr</footer>");
+    try expectContains(fr, ">Accueil</a>");
+    try std.testing.expect(t.exists("fr/tags/actus/index.html"));
+    try std.testing.expect(!t.exists("fr/tags/news/index.html"));
+    try std.testing.expect(t.exists("fr/rss.xml"));
+    try std.testing.expect(t.exists("fr/search-index.json"));
+    try std.testing.expect(!t.exists("fr/blog/english-only/index.html"));
+    try expectContains(try t.read("fr/index.html"), "Bienvenue");
+    try expectContains(try t.read("blog/english-only/index.html"), "<a class=\"lang\" href=\"/fr/\" hreflang=\"fr\">Français</a>");
+    const sitemap = try t.read("sitemap.xml");
+    try expectContains(sitemap, "<loc>https://example.com/fr/blog/post/</loc>");
+    try expectContains(sitemap, "<loc>https://example.com/blog/post/</loc>");
+}
+
+test "images: intrinsic dimensions, automatic resizing, resize() in templates" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const image = @import("image/image.zig");
+
+    const wide = try a.alloc(u8, 300 * 150 * 3);
+    for (wide, 0..) |*p, i| p.* = @truncate((i / 3) % 251);
+    const small = try a.alloc(u8, 96 * 48 * 3);
+    for (small, 0..) |*p, i| p.* = @truncate(i * 5);
+    try t.write("content/post/photo.jpg", try image.encodeJpeg(a, .{ .width = 300, .height = 150, .channels = 3, .pixels = wide }, 90));
+    try t.write("static/img/logo.png", try image.encodePng(a, .{ .width = 96, .height = 48, .channels = 3, .pixels = small }));
+    try t.write("content/post/index.md", "---\ntitle: Post\n---\n![Photo](photo.jpg)\n\n![Logo](/img/logo.png)\n");
+    try t.write("layouts/partials/footer.html",
+        \\{% set thumb = resize("img/logo.png", 32) %}<img class="thumb" src="{{ thumb.url }}" width="{{ thumb.width }}" height="{{ thumb.height }}">
+        \\{% set full = image("/img/logo.png") %}<i>{{ full.width }}x{{ full.height }}</i>
+    );
+
+    try t.write("cairn.toml", "title = \"T\"\n");
+    var d1 = Diagnostics.init(a);
+    const s1 = try t.build(&d1, .{});
+    try std.testing.expectEqualStrings("", try d1.format(a));
+    const page1 = try t.read("post/index.html");
+    try expectContains(page1, "<img src=\"/post/photo.jpg\" alt=\"Photo\" width=\"300\" style=\"aspect-ratio:300/150\" loading=\"lazy\" decoding=\"async\">");
+    try expectContains(page1, "<img src=\"/img/logo.png\" alt=\"Logo\" width=\"96\" style=\"aspect-ratio:96/48\"");
+    try expectContains(page1, "<img class=\"thumb\" src=\"/img/logo.32w.png\" width=\"32\" height=\"16\">");
+    try expectContains(page1, "<i>96x48</i>");
+    try std.testing.expectEqual(@as(usize, 1), s1.images);
+    try std.testing.expectEqual(@as(u32, 32), image.probe(try t.read("img/logo.32w.png")).?.width);
+
+    try t.write("cairn.toml", "title = \"T\"\nimage_max_width = 120\n");
+    var d2 = Diagnostics.init(a);
+    const s2 = try t.build(&d2, .{});
+    const page2 = try t.read("post/index.html");
+    try expectContains(page2, "<img src=\"/post/photo.120w.jpg\" alt=\"Photo\" width=\"120\" style=\"aspect-ratio:120/60\"");
+    try expectContains(page2, "<img src=\"/img/logo.png\" alt=\"Logo\" width=\"96\" style=\"aspect-ratio:96/48\"");
+    const resized = image.probe(try t.read("post/photo.120w.jpg")).?;
+    try std.testing.expectEqual(@as(u32, 120), resized.width);
+    try std.testing.expectEqual(@as(u32, 60), resized.height);
+    try std.testing.expect(t.exists("post/photo.jpg"));
+    try std.testing.expectEqual(@as(usize, 2), s2.images);
+
+    try t.write("cairn.toml", "title = \"T\"\nimage_format = \"webp\"\n");
+    var d4 = Diagnostics.init(a);
+    _ = try t.build(&d4, .{});
+    try std.testing.expectEqualStrings("", try d4.format(a));
+    const page4 = try t.read("post/index.html");
+    try expectContains(page4, "<img src=\"/post/photo.webp\" alt=\"Photo\" width=\"300\" style=\"aspect-ratio:300/150\"");
+    try expectContains(page4, "<img src=\"/img/logo.png\" alt=\"Logo\"");
+    const webp_meta = image.probe(try t.read("post/photo.webp")).?;
+    try std.testing.expectEqual(image.Format.webp, webp_meta.format);
+    try std.testing.expectEqual(@as(u32, 300), webp_meta.width);
+    try std.testing.expect(!t.exists("post/photo.120w.jpg"));
+
+    try t.write("cairn.toml", "title = \"T\"\nimage_max_width = 120\n");
+    var d5 = Diagnostics.init(a);
+    _ = try t.build(&d5, .{});
+
+    try t.write("content/post/index.md", "---\ntitle: Post\n---\n![Photo](photo.jpg)\n\n![Logo](/img/logo.png)\n\nMore text.\n");
+    var d3 = Diagnostics.init(a);
+    const s3 = try t.build(&d3, .{});
+    try std.testing.expect(s3.unchanged >= 2);
+    try std.testing.expect(t.exists("post/photo.120w.jpg"));
+    try std.testing.expect(t.exists("img/logo.32w.png"));
+}
+
+test "multilingual: one content directory per language" {
+    var t = try TestSite.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+
+    try t.write("cairn.toml",
+        \\title = "Site"
+        \\[languages.en]
+        \\name = "English"
+        \\content_dir = "content/en"
+        \\[languages.de]
+        \\name = "Deutsch"
+        \\content_dir = "de"
+        \\
+    );
+    try t.write("content/en/_index.md", "---\ntitle: Home\n---\nHi.\n");
+    try t.write("content/de/_index.md", "---\ntitle: Start\n---\nHallo.\n");
+    try t.write("content/en/docs/guide/index.md", "---\ntitle: Guide\n---\n![shot](shot.png) and [setup](../setup.md)\n");
+    try t.write("content/en/docs/guide/shot.png", "EN");
+    try t.write("content/de/docs/guide/index.md", "---\ntitle: Anleitung\n---\n![bild](shot.png) und [setup](../setup.md)\n");
+    try t.write("content/de/docs/guide/shot.png", "DE");
+    try t.write("content/en/docs/setup.md", "---\ntitle: Setup\n---\nx\n");
+    try t.write("content/de/docs/setup.md", "---\ntitle: Einrichtung\n---\nx\n");
+    try t.write("layouts/partials/footer.de.html", "<footer>Impressum</footer>");
+
+    var d = Diagnostics.init(a);
+    _ = try t.build(&d, .{});
+    try std.testing.expectEqualStrings("", try d.format(a));
+
+    const en = try t.read("docs/guide/index.html");
+    const de = try t.read("de/docs/guide/index.html");
+    try std.testing.expect(!t.exists("en/docs/guide/index.html"));
+    try expectContains(en, "<a href=\"/docs/setup/\">setup</a>");
+    try expectContains(de, "<a href=\"/de/docs/setup/\">setup</a>");
+    try expectContains(en, "<img src=\"/docs/guide/shot.png\"");
+    try expectContains(de, "<img src=\"/de/docs/guide/shot.png\"");
+    try std.testing.expectEqualStrings("EN", try t.read("docs/guide/shot.png"));
+    try std.testing.expectEqualStrings("DE", try t.read("de/docs/guide/shot.png"));
+    try expectContains(en, "hreflang=\"de\" href=\"/de/docs/guide/\"");
+    try expectContains(de, "<footer>Impressum</footer>");
+    try std.testing.expect(std.mem.indexOf(u8, en, "Impressum") == null);
+    try expectContains(try t.read("de/index.html"), "Start");
 }
