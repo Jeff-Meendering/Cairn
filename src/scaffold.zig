@@ -128,7 +128,8 @@ pub fn newContent(allocator: std.mem.Allocator, io: std.Io, site_root: []const u
     else
         try std.fmt.allocPrint(allocator, "{s}.md", .{normalized});
 
-    const full_rel = try std.fs.path.join(allocator, &.{ "content", rel_in_content });
+    // Forward slashes on every platform: the path is shown to the user and works on Windows too.
+    const full_rel = try std.fmt.allocPrint(allocator, "content/{s}", .{rel_in_content});
     var root_dir = try fsutil.openDirPath(io, site_root, .{ .iterate = true });
     defer root_dir.close(io);
 

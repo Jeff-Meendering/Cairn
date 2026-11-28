@@ -95,7 +95,8 @@ pub fn isSafeRelativePath(path: []const u8) bool {
 
 /// Absolute, normalised form of `path` (no symlink resolution).
 fn absolutePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(allocator, &.{path});
+    // Always resolve against the working directory: an absolute `path` replaces it,
+    // and on Windows a rooted path without a drive ("\\site") picks up the current drive.
     const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
     return std.fs.path.resolve(allocator, &.{ cwd, path });

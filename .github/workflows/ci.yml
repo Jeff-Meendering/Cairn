@@ -30,14 +30,16 @@ jobs:
         shell: bash
         run: |
           zig build -Doptimize=ReleaseFast
+          # -o is relative to the site directory.
           ./zig-out/bin/cairn build examples/starter-site -o ci-out --minify
-          test -f ci-out/index.html
-          test -f ci-out/page/2/index.html
-          test -f ci-out/blog/hello-cairn/index.html
-          test -f ci-out/blog/hello-cairn/architecture.svg
-          test -f ci-out/rss.xml
-          test -f ci-out/sitemap.xml
-          test -f ci-out/search-index.json
+          out=examples/starter-site/ci-out
+          test -f $out/index.html
+          test -f $out/page/2/index.html
+          test -f $out/blog/hello-cairn/index.html
+          test -f $out/blog/hello-cairn/architecture.svg
+          test -f $out/rss.xml
+          test -f $out/sitemap.xml
+          test -f $out/search-index.json
           # A second build with no changes must be a no-op.
           ./zig-out/bin/cairn build examples/starter-site -o ci-out --minify | grep -q "Up to date"
 

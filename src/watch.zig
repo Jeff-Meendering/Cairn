@@ -455,7 +455,9 @@ test "watcher reports changes made inside a watched tree" {
     var watcher = Watcher.init();
     defer watcher.deinit();
     watcher.watchTree(io, root);
-    // Without native events (another OS, or a sandbox that forbids them) there is nothing to assert.
+    // macOS and Windows always provide their notification API, so falling back there is a bug.
+    // On Linux inotify can legitimately be unavailable (instance limits in containers).
+    if (builtin.os.tag == .macos or builtin.os.tag == .windows) try std.testing.expect(watcher.isEventDriven());
     if (!watcher.isEventDriven()) return;
 
     // A change that happened after registration must wake the watcher well before the safety interval.
