@@ -229,13 +229,13 @@ fn basePathOf(base_url: []const u8) []const u8 {
 }
 
 const known_keys = [_][]const u8{
-    "author",          "base_url",        "baseURL",         "default_language",
-    "description",     "enable_robots",   "enable_rss",      "enable_search",
-    "enable_sitemap",  "image_dimensions", "image_max_width", "image_quality",
-    "language",        "languageCode",    "languages",       "menu",
-    "menus",           "output_dir",      "paginate",        "params",
-    "publishDir",      "raw_html",        "search_max_kb",   "site_title",
-    "summary_length",  "taxonomies",      "theme",           "title",
+    "author",         "base_url",         "baseURL",         "default_language",
+    "description",    "enable_robots",    "enable_rss",      "enable_search",
+    "enable_sitemap", "image_dimensions", "image_max_width", "image_quality",
+    "language",       "languageCode",     "languages",       "menu",
+    "menus",          "output_dir",       "paginate",        "params",
+    "publishDir",     "raw_html",         "search_max_kb",   "site_title",
+    "summary_length", "taxonomies",       "theme",           "title",
 };
 
 const Field = enum { string, int, boolean, table };

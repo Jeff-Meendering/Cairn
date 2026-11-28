@@ -688,11 +688,11 @@ fn isKeyword(lang: Language, w: []const u8) bool {
             "exit", "true", "false",
         }),
         .ruby => inList(w, &.{
-            "def",     "end",       "class",   "module",           "if",      "elsif",  "else",        "unless",      "while",         "until",
-            "for",     "in",        "do",      "begin",            "rescue",  "ensure", "raise",       "return",      "yield",         "then",
-            "case",    "when",      "require", "require_relative", "include", "extend", "attr_reader", "attr_writer", "attr_accessor", "self",
-            "super",   "nil",       "true",    "false",            "and",     "or",     "not",         "lambda",      "proc",
-            "private", "protected", "public",  "next",             "break",
+            "def",       "end",    "class",   "module",           "if",      "elsif",  "else",        "unless",      "while",         "until",
+            "for",       "in",     "do",      "begin",            "rescue",  "ensure", "raise",       "return",      "yield",         "then",
+            "case",      "when",   "require", "require_relative", "include", "extend", "attr_reader", "attr_writer", "attr_accessor", "self",
+            "super",     "nil",    "true",    "false",            "and",     "or",     "not",         "lambda",      "proc",          "private",
+            "protected", "public", "next",    "break",
         }),
         .lua => inList(w, &.{
             "and",   "break", "do",    "else", "elseif", "end", "false",  "for",    "function", "goto",

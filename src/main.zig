@@ -295,7 +295,7 @@ fn commandBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     var cfg = try loadConfig(allocator, io, flags.site_root, &diagnostics);
     if (flags.base_url) |bu| cfg.setBaseUrl(bu);
 
-    const out_dir = flags.out orelse try resolveOutputPath(allocator, flags.site_root, cfg.output_dir);
+    const out_dir = try resolveOutputPath(allocator, flags.site_root, flags.out orelse cfg.output_dir);
     const summary = cairn.buildSite(allocator, io, .{
         .site_root = flags.site_root,
         .out_dir = out_dir,
@@ -348,7 +348,7 @@ fn commandServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
 
     var diagnostics = cairn.Diagnostics.init(allocator);
     const cfg = try loadConfig(allocator, io, flags.site_root, &diagnostics);
-    const out_dir = flags.out orelse try resolveOutputPath(allocator, flags.site_root, ".cairn-dev");
+    const out_dir = try resolveOutputPath(allocator, flags.site_root, flags.out orelse ".cairn-dev");
     if (try cairn.fsutil.outputWouldClobberSource(allocator, io, flags.site_root, out_dir)) {
         return fail("the output directory must not be the site directory or one of its parents", .{});
     }
@@ -424,4 +424,9 @@ test "flag parsing" {
 
     try std.testing.expectError(error.InvalidArguments, parseFlags(&.{"--minify=false"}, false));
     try std.testing.expectError(error.ShowHelp, parseFlags(&.{"--help"}, false));
+
+    const rel = try resolveOutputPath(std.testing.allocator, "examples/starter-site", "ci-out");
+    defer std.testing.allocator.free(rel);
+    try std.testing.expectEqualStrings("examples/starter-site" ++ std.fs.path.sep_str ++ "ci-out", rel);
+    try std.testing.expectEqualStrings("ci-out", try resolveOutputPath(std.testing.allocator, ".", "ci-out"));
 }

@@ -113,7 +113,6 @@ fn normalizeNewlines(allocator: std.mem.Allocator, src: []const u8) ![]const u8 
     return out.items;
 }
 
-
 fn charTable(comptime chars: []const u8) [256]bool {
     var table = [_]bool{false} ** 256;
     for (chars) |c| table[c] = true;
@@ -321,7 +320,6 @@ fn normalizeLabel(buf: *std.ArrayList(u8), a: std.mem.Allocator, raw: []const u8
     }
     return buf.items;
 }
-
 
 const Span = struct { start: usize, end: usize, next: usize };
 
@@ -600,7 +598,6 @@ fn isThematicBreak(s: []const u8) bool {
     return count >= 3;
 }
 
-
 const PlaceholderRef = struct { index: usize, len: usize };
 
 fn matchPlaceholder(text: []const u8) ?PlaceholderRef {
@@ -793,7 +790,6 @@ fn bareUrlAt(s: []const u8, run_start: usize, colon: usize, in_brackets: bool) ?
     if (end <= body) return null;
     return .{ .start = start, .end = end };
 }
-
 
 const Kind = enum(u8) {
     document,
@@ -1499,7 +1495,6 @@ const Parser = struct {
         return if (s[i] == '\n') i + 1 else null;
     }
 };
-
 
 const ItemKind = enum(u8) {
     text,
@@ -2535,7 +2530,6 @@ fn appendUrl(out: *std.ArrayList(u8), a: std.mem.Allocator, url: []const u8) !vo
     }
     if (start < url.len) try out.appendSlice(a, url[start..]);
 }
-
 
 fn collapseSpaces(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
